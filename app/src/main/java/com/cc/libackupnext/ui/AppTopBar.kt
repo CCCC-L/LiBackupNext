@@ -134,6 +134,8 @@ fun AppTopBar(
     allSelected: Boolean = false,
     onSelectAll: (() -> Unit)? = null,
     onInvert: (() -> Unit)? = null,
+    /** 多选模式下的「更多」菜单内容；不传就只有全选 / 反选两颗按钮。 */
+    selectionMoreMenuContent: (@Composable (onDismiss: () -> Unit) -> Unit)? = null,
     /** 非空时在「更多」菜单里多一项「新建应用备份」。 */
     onCreateBackup: (() -> Unit)? = null,
     /** 非空时在「更多」菜单里多一项「管理应用备份」。 */
@@ -143,6 +145,8 @@ fun AppTopBar(
     manageBackupLabel: String = "管理应用备份",
     /** 非空时在「更多」菜单里多一项「设置」。 */
     onOpenSettings: (() -> Unit)? = null,
+    /** 非空时在「更多」菜单里多一项「管理黑名单」；只有应用页传。 */
+    onOpenBlocklist: (() -> Unit)? = null,
     /** 「重新加载」；传 null 就不显示这一项（设置页）。 */
     onReload: (() -> Unit)? = null,
     /** 非空时在「更多」菜单末尾加「继续未完成（N）」；只有 tab 页传。 */
@@ -196,10 +200,21 @@ fun AppTopBar(
     }
     val displayQuery = if (isSearching) searchQuery else closingQuery
 
-    val isMoreMenuExpanded = if (viewModel != null) {
-        viewModel.isMoreMenuExpanded.collectAsState().value
-    } else {
-        false
+    // 多选态的「更多」不走下面那套菜单
+    var selectionMoreExpanded by remember { mutableStateOf(false) }
+    // 退出多选时收掉，否则下次进来会自己弹开
+    LaunchedEffect(selectionMode) {
+        if (!selectionMode) selectionMoreExpanded = false
+    }
+
+    // 菜单开没开是纯 UI 状态，不进 ViewModel；收在这里，传不传 ViewModel 都能用
+    var moreMenuExpanded by remember { mutableStateOf(false) }
+    var userMenuExpanded by remember { mutableStateOf(false) }
+
+    // 切页签时收掉菜单：顶栏复用，不收会跟着滑过去
+    LaunchedEffect(title) {
+        moreMenuExpanded = false
+        userMenuExpanded = false
     }
 
     // 用户菜单状态
@@ -207,11 +222,6 @@ fun AppTopBar(
         viewModel.users.collectAsState().value
     } else {
         emptyList()
-    }
-    val isUserMenuExpanded = if (viewModel != null) {
-        viewModel.isUserMenuExpanded.collectAsState().value
-    } else {
-        false
     }
     val currentUserId = if (viewModel != null) {
         viewModel.currentUserId.collectAsState().value
@@ -254,7 +264,7 @@ fun AppTopBar(
     // 但菜单是实打实有内容的，所以它本身也算「有菜单」。
     val hasMoreMenu = moreMenuContent != null || onReload != null ||
             onCreateBackup != null || onManageBackup != null ||
-            onOpenSettings != null || onRetryPending != null
+            onOpenSettings != null || onOpenBlocklist != null || onRetryPending != null
     val moreAnimated by rememberEraseProgress(visible = hasMoreMenu)
     // 连续模式：更多按钮也走权重（设置页没有它），和用户 / 中间按钮同一套擦除。
     // 未完成批次是离散状态，单独补一段 200ms —— 否则在设置页把它清掉时按钮会瞬间消失。
@@ -440,6 +450,22 @@ fun AppTopBar(
                         contentDescription = "反选"
                     )
                 }
+                // 多选态的更多菜单：批量页在这里放「加入黑名单」
+                if (selectionMoreMenuContent != null) {
+                    Box {
+                        IconButton(onClick = { selectionMoreExpanded = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "更多")
+                        }
+                        DropdownMenu(
+                            expanded = selectionMoreExpanded,
+                            onDismissRequest = { selectionMoreExpanded = false },
+                            shape = MaterialTheme.shapes.large,
+                            containerColor = menuColor
+                        ) {
+                            selectionMoreMenuContent.invoke { selectionMoreExpanded = false }
+                        }
+                    }
+                }
             } else {
             // ===== 用户按钮：和搜索按钮同一套擦除动画 =====
             Box(
@@ -451,19 +477,17 @@ fun AppTopBar(
             ) {
                 IconButton(
                     onClick = {
-                        viewModel?.let { vm ->
-                            vm.loadUsers()
-                            vm.isUserMenuExpanded.value = true
-                        }
+                        viewModel?.loadUsers()
+                        userMenuExpanded = true
                     },
                     modifier = Modifier.requiredWidth(IconSlotWidth)
                 ) {
                     Icon(Icons.Default.Person, contentDescription = "用户")
                 }
                 DropdownMenu(
-                    expanded = isUserMenuExpanded,
+                    expanded = userMenuExpanded,
                     onDismissRequest = {
-                        viewModel?.let { it.isUserMenuExpanded.value = false }
+                        userMenuExpanded = false
                     },
                     shape = MaterialTheme.shapes.large,
                     containerColor = menuColor
@@ -479,10 +503,8 @@ fun AppTopBar(
                                 text = { Text(user.name) },
                                 // 只改这一个值：谁需要跟着变，谁自己盯着它（见 MainViewModel.init）
                                 onClick = {
-                                    viewModel?.let { vm ->
-                                        vm.isUserMenuExpanded.value = false
-                                        vm.currentUserId.value = user.id
-                                    }
+                                    userMenuExpanded = false
+                                    viewModel?.currentUserId?.let { it.value = user.id }
                                 },
                                 leadingIcon = {
                                     RadioButton(
@@ -508,7 +530,7 @@ fun AppTopBar(
                 ) {
                     IconButton(
                         onClick = {
-                            viewModel?.let { it.isMoreMenuExpanded.value = true }
+                            moreMenuExpanded = true
                         },
                         // 菜单空 / 搜索弹出时都整体擦除：宽度收到 0、内容淡出，和搜索按钮同一套。
                         // 两处权重相乘：任一为 0 就收起。
@@ -525,15 +547,15 @@ fun AppTopBar(
                         )
                     }
                     DropdownMenu(
-                        expanded = isMoreMenuExpanded,
+                        expanded = moreMenuExpanded,
                         onDismissRequest = {
-                            viewModel?.let { it.isMoreMenuExpanded.value = false }
+                            moreMenuExpanded = false
                         },
                         shape = MaterialTheme.shapes.large,
                         containerColor = menuColor
                     ) {
                         val dismissMoreMenu: () -> Unit = {
-                            viewModel?.let { it.isMoreMenuExpanded.value = false }
+                            moreMenuExpanded = false
                         }
                         if (moreMenuContent != null) {
                             moreMenuContent.invoke(dismissMoreMenu)
@@ -543,6 +565,7 @@ fun AppTopBar(
                                 onCreateBackup = onCreateBackup,
                                 onManageBackup = onManageBackup,
                                 onOpenSettings = onOpenSettings,
+                                onOpenBlocklist = onOpenBlocklist,
                                 onRetryPending = onRetryPending,
                                 pendingRetryCount = pendingRetryCount,
                                 createBackupLabel = createBackupLabel,
@@ -622,6 +645,7 @@ private fun DefaultMoreMenuContent(
     onCreateBackup: (() -> Unit)?,
     onManageBackup: (() -> Unit)?,
     onOpenSettings: (() -> Unit)?,
+    onOpenBlocklist: (() -> Unit)?,
     onRetryPending: (() -> Unit)?,
     pendingRetryCount: Int,
     createBackupLabel: String,
@@ -653,6 +677,15 @@ private fun DefaultMoreMenuContent(
             onClick = {
                 onDismiss()
                 onManageBackup.invoke()
+            }
+        )
+    }
+    if (onOpenBlocklist != null) {
+        DropdownMenuItem(
+            text = { Text("管理黑名单") },
+            onClick = {
+                onDismiss()
+                onOpenBlocklist.invoke()
             }
         )
     }

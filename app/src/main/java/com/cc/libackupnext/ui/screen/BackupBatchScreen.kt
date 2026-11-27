@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.cc.libackupnext.data.AppBackupSummary
 import com.cc.libackupnext.data.AppInfo
+import com.cc.libackupnext.data.matchesQuery
 import com.cc.libackupnext.data.BackupBatchMode
 import com.cc.libackupnext.data.BackupEntry
 import com.cc.libackupnext.data.BackupGroup
@@ -95,6 +96,7 @@ import com.cc.libackupnext.ui.di.LocalOperationPlanner
 import com.cc.libackupnext.ui.di.LocalRepoReader
 import com.cc.libackupnext.ui.di.LocalRepoWriter
 import com.cc.libackupnext.ui.di.LocalRestoreUseCase
+import com.cc.libackupnext.ui.dialog.AddToBlocklistDialog
 import com.cc.libackupnext.ui.dialog.BackupHelpDialog
 import com.cc.libackupnext.ui.dialog.BackupProgressDialog
 import com.cc.libackupnext.ui.dialog.ProgressSection
@@ -284,10 +286,7 @@ fun BackupBatchScreen(
         val filtered = if (query.isEmpty()) {
             apps
         } else {
-            apps.filter {
-                it.name.contains(query, ignoreCase = true) ||
-                        it.packageName.contains(query, ignoreCase = true)
-            }
+            apps.filter { it.matchesQuery(query) }
         }
         if (!pinDifferent) return@calc filtered
 
@@ -842,6 +841,8 @@ fun BackupBatchScreen(
     BackHandler(enabled = running) { }
 
     var showHelp by remember { mutableStateOf(false) }
+    // 加入黑名单前的确认：会把应用从所有列表里拿掉
+    var showBlocklistConfirm by remember { mutableStateOf(false) }
 
     // 页面被销毁（切用户等）时别把前台服务和通知留在通知栏
     DisposableEffect(Unit) {
@@ -904,6 +905,21 @@ fun BackupBatchScreen(
                         visibleApps.all { it.packageName in multiSelected },
                 onSelectAll = { selectAllVisible() },
                 onInvert = { invertSelection() },
+                // 只有应用页有黑名单；文件页的多选是一批路径，加进去没意义
+                selectionMoreMenuContent = if (targets.any { it.isApp }) {
+                    { onDismiss ->
+                        DropdownMenuItem(
+                            text = { Text("加入黑名单（${multiSelected.size}）") },
+                            enabled = multiSelected.isNotEmpty(),
+                            onClick = {
+                                onDismiss()
+                                showBlocklistConfirm = true
+                            }
+                        )
+                    }
+                } else {
+                    null
+                },
                 navigationIcon = {
                     // 多选中点返回先退出多选，再退页面
                     IconButton(
@@ -1064,6 +1080,20 @@ fun BackupBatchScreen(
                 connectionInterrupted = false
             },
             connectionInterrupted = connectionInterrupted
+        )
+    }
+
+    if (showBlocklistConfirm) {
+        AddToBlocklistDialog(
+            // 用 apps 而不是 visibleApps：搜索后已选的行可能不可见
+            apps = apps.filter { it.packageName in multiSelected },
+            onDismiss = { showBlocklistConfirm = false },
+            onConfirmed = {
+                // 勾选也要清：不清会多算，备份还会带上已拉黑的应用
+                multiSelected.forEach { selected.remove(it) }
+                showBlocklistConfirm = false
+                exitMultiSelect()
+            }
         )
     }
 

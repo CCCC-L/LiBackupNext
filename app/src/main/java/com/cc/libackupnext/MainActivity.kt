@@ -40,6 +40,7 @@ import com.cc.libackupnext.ui.component.keepScreenOnWhen
 import com.cc.libackupnext.ui.di.LocalBackupPrefs
 import com.cc.libackupnext.ui.di.LocalBackupTargets
 import com.cc.libackupnext.ui.di.LocalBackupUseCase
+import com.cc.libackupnext.ui.di.LocalBlocklist
 import com.cc.libackupnext.ui.di.LocalDeviceGateway
 import com.cc.libackupnext.ui.di.LocalDirectoryBrowser
 import com.cc.libackupnext.ui.di.LocalOperationPlanner
@@ -89,6 +90,7 @@ class MainActivity : ComponentActivity() {
                 LocalViewPrefs provides container.viewPrefs,
                 LocalBackupPrefs provides container.backupPrefs,
                 LocalPendingBatchStore provides container.pendingBatch,
+                LocalBlocklist provides container.blocklist,
             ) {
                 AppManagerTheme {
                     Surface(

@@ -57,6 +57,7 @@ import com.cc.libackupnext.ui.AppTopBar
 import com.cc.libackupnext.ui.MainViewModel
 import com.cc.libackupnext.ui.component.AppDialog
 import com.cc.libackupnext.ui.component.AppListContainer
+import com.cc.libackupnext.ui.component.ConfirmActionDialog
 import com.cc.libackupnext.ui.component.countText
 import com.cc.libackupnext.ui.di.LocalBackupUseCase
 import com.cc.libackupnext.ui.di.LocalDeviceGateway
@@ -64,6 +65,7 @@ import com.cc.libackupnext.ui.di.LocalOperationPlanner
 import com.cc.libackupnext.ui.di.LocalRepoReader
 import com.cc.libackupnext.ui.di.LocalRepoWriter
 import com.cc.libackupnext.ui.di.LocalRestoreUseCase
+import com.cc.libackupnext.ui.dialog.AddToBlocklistDialog
 import com.cc.libackupnext.ui.dialog.BackupHelpDialog
 import com.cc.libackupnext.ui.dialog.BackupProgressDialog
 import com.cc.libackupnext.ui.dialog.ProgressSection
@@ -71,12 +73,12 @@ import com.cc.libackupnext.ui.dialog.rememberDoubleClickGuard
 import com.cc.libackupnext.ui.screen.detail.BackupEntryRow
 import com.cc.libackupnext.ui.screen.detail.BackupManageDialog
 import com.cc.libackupnext.ui.screen.detail.BackupOptionsDialog
-import com.cc.libackupnext.ui.screen.detail.ConfirmActionDialog
 import com.cc.libackupnext.ui.screen.detail.DetailHeader
 import com.cc.libackupnext.ui.screen.detail.NoteEditDialog
 import com.cc.libackupnext.ui.screen.detail.detailTargetOf
 import com.cc.libackupnext.ui.theme.heighLightColor
 import com.cc.libackupnext.ui.util.AppIconStore
+import com.cc.libackupnext.ui.util.deleteAllBackupsWithFeedback
 import com.cc.libackupnext.util.AppLog
 import com.cc.libackupnext.util.BackupNotifier
 import com.cc.libackupnext.util.KeepAwake
@@ -251,6 +253,8 @@ fun AppBackupScreen(
     var confirmDeleteAll by remember { mutableStateOf(false) }
     // 移除文件夹前的确认
     var confirmRemoveDir by remember { mutableStateOf(false) }
+    // 加入黑名单前的确认：应用会从所有列表里消失，先问一句
+    var confirmBlock by remember { mutableStateOf(false) }
 
     // 覆盖备份 / 删除需要双击确认
     val doubleClickGuard = rememberDoubleClickGuard()
@@ -490,21 +494,15 @@ fun AppBackupScreen(
     fun deleteAllBackups() {
         confirmDeleteAll = false
         scope.launch {
-            KeepAwake.acquire(context)
-            try {
-                writer.deleteAll(displayApp.packageName)
-                    .onSuccess { count ->
-                        AppLog.toastOnMain(if (count == 0) "没有可删除的备份" else "删除成功")
-                        reloadKey++
-                        // 备份全删了，只在备份里存在的应用也要从列表里去掉，整表重读
-                        viewModel.loadList(scrollToTop = false)
-                    }
-                    .onFailure {
-                        AppLog.e("删除", "删除失败", it)
-                        AppLog.toastOnMain("删除失败：${it.message ?: "未知错误"}")
-                    }
-            } finally {
-                KeepAwake.release()
+            val count = deleteAllBackupsWithFeedback(
+                writer = writer,
+                context = context,
+                packageName = displayApp.packageName,
+            )
+            if (count != null) {
+                reloadKey++
+                // 备份全删了，只在备份里存在的应用也要从列表里去掉，整表重读
+                viewModel.loadList(scrollToTop = false)
             }
         }
     }
@@ -720,8 +718,11 @@ fun AppBackupScreen(
                 moreMenuContent = { onDismiss ->
                     DetailMoreMenu(
                         canRemoveDir = onRemoveDir != null,
+                        // 黑名单是应用概念：文件夹和系统数据没有这一项
+                        canBlock = target.isApp,
                         onDismiss = onDismiss,
                         onRequestRemoveDirConfirm = { confirmRemoveDir = true },
+                        onRequestBlockConfirm = { confirmBlock = true },
                         onRequestDeleteAllConfirm = { confirmDeleteAll = true }
                     )
                 }
@@ -810,6 +811,17 @@ fun AppBackupScreen(
         ) { Text("「${displayApp.packageName}」将不再作为备份目标。") }
     }
 
+    if (confirmBlock) {
+        AddToBlocklistDialog(
+            apps = listOf(displayApp),
+            onDismiss = { confirmBlock = false },
+            onConfirmed = {
+                confirmBlock = false
+                onBack()
+            }
+        )
+    }
+
     // 帮助对话框：内容随目标类型变（应用 / 文件 / Wi-Fi / 联系人 / 通话记录）
     if (showHelpDialog) {
         BackupHelpDialog(
@@ -887,16 +899,17 @@ fun AppBackupScreen(
 }
 
 /**
- * 详情页右上角「更多」菜单：移除文件夹（仅文件夹目标）+ 删除全部备份。
+ * 详情页右上角「更多」菜单：移除文件夹（仅文件夹目标）、加入黑名单（仅应用）、删除全部备份。
  *
- * 「移除文件夹」只退出备份目标、不删备份，但仍是状态变更（要回到列表里重新加回来），
- * 所以统一先弹一次确认，这里只负责发起请求。
+ * 三个都是状态变更，统一先弹确认，这里只负责发起。
  */
 @Composable
 private fun DetailMoreMenu(
     canRemoveDir: Boolean,
+    canBlock: Boolean,
     onDismiss: () -> Unit,
     onRequestRemoveDirConfirm: () -> Unit,
+    onRequestBlockConfirm: () -> Unit,
     onRequestDeleteAllConfirm: () -> Unit,
 ) {
     if (canRemoveDir) {
@@ -905,6 +918,15 @@ private fun DetailMoreMenu(
             onClick = {
                 onDismiss()
                 onRequestRemoveDirConfirm()
+            }
+        )
+    }
+    if (canBlock) {
+        DropdownMenuItem(
+            text = { Text("加入黑名单") },
+            onClick = {
+                onDismiss()
+                onRequestBlockConfirm()
             }
         )
     }

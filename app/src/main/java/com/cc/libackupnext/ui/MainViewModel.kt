@@ -16,9 +16,11 @@ import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.PendingBatch
 import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.UserAccount
+import com.cc.libackupnext.data.matchesQuery
 import com.cc.libackupnext.data.prefs.PendingBatchStore
 import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.data.prefs.ViewPrefs
+import com.cc.libackupnext.service.blocklist.Blocklist
 import com.cc.libackupnext.service.gateway.BackendErrors
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.RepoReader
@@ -56,6 +58,7 @@ class MainViewModel(
     private val pendingStore: PendingBatchStore,
     private val repoDisplay: RepoDisplay,
     private val device: DeviceGateway,
+    private val blocklist: Blocklist,
 ) : AndroidViewModel(application) {
 
     // ==================== 应用数据 ====================
@@ -64,6 +67,14 @@ class MainViewModel(
 
     private val _displayApps = MutableStateFlow<List<AppInfo>>(emptyList())
     val displayApps: StateFlow<List<AppInfo>> = _displayApps.asStateFlow()
+
+    /**
+     * 黑名单里的应用，供「管理黑名单」页渲染。
+     *
+     * 数据源是黑名单本身：卸载后的残留也要能看到，否则永远清不掉。
+     */
+    private val _blockedApps = MutableStateFlow<List<AppInfo>>(emptyList())
+    val blockedApps: StateFlow<List<AppInfo>> = _blockedApps.asStateFlow()
 
     // ==================== 加载状态 ====================
     private val _isLoading = MutableStateFlow(true)
@@ -87,7 +98,6 @@ class MainViewModel(
     var isSearching = MutableStateFlow(false)
     var searchQuery = MutableStateFlow("")
     var isSortMenuExpanded = MutableStateFlow(false)
-    var isMoreMenuExpanded = MutableStateFlow(false)
 
     // ==================== 未完成批次 ====================
     /**
@@ -144,7 +154,6 @@ class MainViewModel(
     private val _users = MutableStateFlow<List<UserAccount>>(emptyList())
     val users: StateFlow<List<UserAccount>> = _users.asStateFlow()
 
-    var isUserMenuExpanded = MutableStateFlow(false)
     var currentUserId = MutableStateFlow(0)
 
     // ==================== 系统数据条数 ====================
@@ -267,6 +276,16 @@ class MainViewModel(
                 if (_loadedUserId.value != userId) loadList()
             }
         }
+
+        // 黑名单变了：两份列表一起重算。drop(1) 跳过初始值，那份由 publishApps 发
+        viewModelScope.launch {
+            blocklist.keys.drop(1).collect { blocked ->
+                _blockedApps.value = withContext(Dispatchers.Default) {
+                    computeBlocked(_allApps.value, blocked)
+                }
+                applyFiltersAndSort()
+            }
+        }
     }
 
     // ==================== 用户 ====================
@@ -370,7 +389,7 @@ class MainViewModel(
                 if (!silent) {
                     if (!fromPullRefresh) {
                         _allApps.value = installed
-                        _displayApps.value = withContext(Dispatchers.Default) { computeDisplay(installed) }
+                        publishApps(installed)
                         if (scrollToTop) requestScrollToTop()
                     }
                     _loadedUserId.value = userId
@@ -396,7 +415,7 @@ class MainViewModel(
                     // 只有当列表不一样的情况下才更新
                     if (merged != _allApps.value) {
                         _allApps.value = merged
-                        _displayApps.value = withContext(Dispatchers.Default) { computeDisplay(merged) }
+                        publishApps(merged)
                     }
                     // 列表里要显示「x个备份」，顺便给「备份时间」排序准备数据
                     loadBackupSummaries(merged, overview)
@@ -404,7 +423,7 @@ class MainViewModel(
                 }
 
                 _allApps.value = merged
-                _displayApps.value = withContext(Dispatchers.Default) { computeDisplay(merged) }
+                publishApps(merged)
 
                 // 列表里要显示「x个备份」，顺便给「备份时间」排序准备数据
                 loadBackupSummaries(merged, overview)
@@ -514,12 +533,15 @@ class MainViewModel(
             list = list.filter { !it.isSystem }
         }
 
+        // 黑名单：应用页、新建备份、管理备份三处共用这个列表，过滤一次全生效
+        val blocked = blocklist.keys.value
+        if (blocked.isNotEmpty()) {
+            list = list.filterNot { it.packageName in blocked }
+        }
+
         val query = searchQuery.value
         if (query.isNotBlank()) {
-            list = list.filter {
-                it.name.contains(query, ignoreCase = true) ||
-                        it.packageName.contains(query, ignoreCase = true)
-            }
+            list = list.filter { it.matchesQuery(query) }
         }
 
         list = when (sortType.value) {
@@ -533,6 +555,31 @@ class MainViewModel(
         if (isReverse.value) list = list.asReversed()
 
         return list
+    }
+
+    /**
+     * 黑名单页的行：以黑名单为数据源，找不到已装应用就用包名兜底。
+     */
+    private fun computeBlocked(source: List<AppInfo>, blocked: Set<String>): List<AppInfo> {
+        if (blocked.isEmpty()) return emptyList()
+        val byPackage = source.associateBy { it.packageName }
+        return blocked.map { packageName ->
+            byPackage[packageName] ?: AppInfo(
+                name = packageName,
+                packageName = packageName,
+                onlyInBackup = true
+            )
+        }.sortedBy { it.name.lowercase() }
+    }
+
+    /** 应用列表和黑名单页同时更新，避免两份数据短暂对不上。 */
+    private suspend fun publishApps(source: List<AppInfo>) {
+        val blocked = blocklist.keys.value
+        val pair = withContext(Dispatchers.Default) {
+            computeDisplay(source) to computeBlocked(source, blocked)
+        }
+        _displayApps.value = pair.first
+        _blockedApps.value = pair.second
     }
 
     // ==================== 搜索操作 ====================

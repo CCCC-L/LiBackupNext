@@ -5,6 +5,7 @@ import com.cc.libackupnext.data.prefs.BackupPrefs
 import com.cc.libackupnext.data.prefs.PendingBatchStore
 import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.data.prefs.ViewPrefs
+import com.cc.libackupnext.service.blocklist.Blocklist
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.DirectoryBrowser
 import com.cc.libackupnext.service.gateway.RepoAdmin
@@ -101,4 +102,9 @@ val LocalBackupPrefs = staticCompositionLocalOf<BackupPrefs> {
 /** 未完成批次缓存：列表页读写「上次没跑完的活」。 */
 val LocalPendingBatchStore = staticCompositionLocalOf<PendingBatchStore> {
     error("PendingBatchStore 未提供：请确认 AppRoot 里有 CompositionLocalProvider")
+}
+
+/** 黑名单：加入 / 移出。界面不直接改 prefs，理由同 [LocalBackupTargets]。 */
+val LocalBlocklist = staticCompositionLocalOf<Blocklist> {
+    error("Blocklist 未提供：请确认 AppRoot 里有 CompositionLocalProvider")
 }

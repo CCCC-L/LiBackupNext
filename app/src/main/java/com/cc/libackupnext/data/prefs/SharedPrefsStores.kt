@@ -52,6 +52,7 @@ private object Keys {
     const val RETENTION_LIMIT = "retention_limit"
     const val FETCH_ICON_FROM_REPO = "fetch_icon_from_repo"
     const val PAUSED_APPS = "paused_apps"
+    const val BLOCKLIST = "blocklist"
     const val EXTRA_DIRS = "extra_dirs"
     const val CHECK_UPDATE_ON_LAUNCH = "check_update_on_launch"
     const val COLOR_SEED = "color_seed"
@@ -256,6 +257,42 @@ internal class SharedBackupPrefs(context: Context) : BackupPrefs {
     override fun clearPausedApps() {
         prefs.edit { remove(Keys.PAUSED_APPS) }
     }
+}
+
+internal class SharedBlocklistPrefs(context: Context) : BlocklistPrefs {
+
+    private val prefs = PrefsFile.of(context)
+
+    private val state = MutableStateFlow(read())
+
+    override val keys: StateFlow<Set<String>> = state.asStateFlow()
+
+    override fun addAll(packageNames: Collection<String>) {
+        val cleaned = packageNames.filter { it.isNotBlank() }.toSet()
+        if (cleaned.isEmpty()) return
+        val next = state.value + cleaned
+        // 没有新增就不写盘
+        if (next == state.value) return
+        prefs.edit { putStringSet(Keys.BLOCKLIST, next) }
+        state.value = next
+    }
+
+    override fun remove(packageName: String) {
+        val next = state.value - packageName
+        if (next == state.value) return
+        prefs.edit { putStringSet(Keys.BLOCKLIST, next) }
+        state.value = next
+    }
+
+    override fun clear() {
+        if (state.value.isEmpty()) return
+        prefs.edit { remove(Keys.BLOCKLIST) }
+        state.value = emptySet()
+    }
+
+    private fun read(): Set<String> =
+        // 返回的可能是内部引用，拷贝一份
+        prefs.getStringSet(Keys.BLOCKLIST, null)?.toSet() ?: emptySet()
 }
 
 internal class SharedPendingBatchStore(context: Context) : PendingBatchStore {

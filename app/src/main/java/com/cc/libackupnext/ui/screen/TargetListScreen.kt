@@ -55,7 +55,7 @@ fun TargetListScreen(
     rows: List<TargetRow>,
     summaries: Map<String, AppBackupSummary>,
     listState: LazyListState,
-    onOpen: (AppInfo) -> Unit,
+    onOpen: ((AppInfo) -> Unit)? = null,
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PageContentPadding,
     extraBottomText: (AppInfo) -> String? = { null },
@@ -70,11 +70,16 @@ fun TargetListScreen(
      * 应用和固定目标不看这个。
      */
     exists: (String) -> Boolean = { true },
+    /** 是否显示「x个备份」脚注；黑名单页传 false。 */
+    showBackupCount: Boolean = true,
+    /** 行尾内容；传了就完全接管，不再回退到目标默认的。 */
+    trailingOf: ((TargetRow) -> (@Composable () -> Unit)?)? = null,
 ) {
     Box(modifier = modifier.fillMaxSize()) {
         if (onRefresh == null) {
             ListContent(
-                rows, summaries, listState, onOpen, contentPadding, extraBottomText, subtitleOf, exists
+                rows, summaries, listState, onOpen, contentPadding, extraBottomText, subtitleOf,
+                exists, showBackupCount, trailingOf
             )
         } else {
             // 下拉刷新：手势只作用于列表，刷新时不显示全屏 loading
@@ -97,7 +102,8 @@ fun TargetListScreen(
                 }
             ) {
                 ListContent(
-                    rows, summaries, listState, onOpen, contentPadding, extraBottomText, subtitleOf, exists
+                    rows, summaries, listState, onOpen, contentPadding, extraBottomText, subtitleOf,
+                    exists, showBackupCount, trailingOf
                 )
             }
         }
@@ -123,11 +129,13 @@ private fun ListContent(
     rows: List<TargetRow>,
     summaries: Map<String, AppBackupSummary>,
     listState: LazyListState,
-    onOpen: (AppInfo) -> Unit,
+    onOpen: ((AppInfo) -> Unit)?,
     contentPadding: PaddingValues,
     extraBottomText: (AppInfo) -> String?,
     subtitleOf: ((TargetRow) -> String?)?,
     exists: (String) -> Boolean,
+    showBackupCount: Boolean,
+    trailingOf: ((TargetRow) -> (@Composable () -> Unit)?)?,
 ) {
     AppListContainer(
         items = rows,
@@ -154,11 +162,17 @@ private fun ListContent(
             title = view.title,
             subtitle = view.subtitle,
             // 目录的备份列表跨用户共享，查概况要用归一后的身份
-            bottomText = "${summaries[MediaPath.backupKey(row.item.packageName)]?.count ?: 0}个备份",
+            bottomText = if (showBackupCount) {
+                "${summaries[MediaPath.backupKey(row.item.packageName)]?.count ?: 0}个备份"
+            } else {
+                ""
+            },
             extraBottomText = extraBottomText(row.item),
             shape = shape,
-            trailingContent = view.trailing(),
-            onClick = { onOpen(row.item) }
+            // 传了 trailingOf 就完全由调用方决定行尾
+            trailingContent = if (trailingOf != null) trailingOf.invoke(row) else view.trailing(),
+            // onOpen 为 null 表示行不可点
+            onClick = onOpen?.let { open -> { open(row.item) } }
         )
     }
 }

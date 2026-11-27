@@ -63,6 +63,7 @@ import com.cc.libackupnext.ui.MainViewModel
 import com.cc.libackupnext.ui.SortMenuExtra
 import com.cc.libackupnext.ui.component.countText
 import com.cc.libackupnext.ui.di.LocalBackupTargets
+import com.cc.libackupnext.ui.di.LocalBlocklist
 import com.cc.libackupnext.ui.di.LocalDeviceGateway
 import com.cc.libackupnext.ui.di.LocalPendingBatchStore
 import com.cc.libackupnext.ui.di.LocalRepoDisplay
@@ -93,11 +94,14 @@ private fun appListViewModel(): MainViewModel {
     val pendingBatch = LocalPendingBatchStore.current
     val repoDisplay = LocalRepoDisplay.current
     val device = LocalDeviceGateway.current
+    val blocklist = LocalBlocklist.current
     return viewModel(
         factory = viewModelFactory {
             initializer {
                 val application = this[APPLICATION_KEY] as Application
-                MainViewModel(application, reader, viewPrefs, pendingBatch, repoDisplay, device)
+                MainViewModel(
+                    application, reader, viewPrefs, pendingBatch, repoDisplay, device, blocklist
+                )
             }
         }
     )
@@ -116,8 +120,10 @@ fun AppListScreen(
     val repoDisplay = LocalRepoDisplay.current
     val device = LocalDeviceGateway.current
     val backupTargets = LocalBackupTargets.current
+    val blocklist = LocalBlocklist.current
 
     val displayApps by viewModel.displayApps.collectAsState()
+    val blockedApps by viewModel.blockedApps.collectAsState()
     val backupSummaries by viewModel.backupSummaries.collectAsState()
     val sortType by viewModel.sortType.collectAsState()
     val isReverse by viewModel.isReverse.collectAsState()
@@ -416,7 +422,12 @@ fun AppListScreen(
         route = AppRoute.LIST
     }
 
-    // 仓库列表 / 关于页：返回设置 tab
+    // 黑名单页：返回列表
+    BackHandler(enabled = route == AppRoute.BLOCKLIST) {
+        route = AppRoute.LIST
+    }
+
+    // 仓库列表 / 关于页：返回列表
     BackHandler(enabled = route == AppRoute.REPOS || route == AppRoute.ABOUT) {
         route = AppRoute.LIST
     }
@@ -454,6 +465,25 @@ fun AppListScreen(
                 onBack = { route = AppRoute.LIST },
                 onOpenFolderPicker = onOpenFolderPicker,
                 onRepoChanged = ::onRepoChanged
+            )
+
+            AppRoute.BLOCKLIST -> BlocklistScreen(
+                apps = blockedApps,
+                summaries = backupSummaries,
+                onRemove = { app ->
+                    // 语义在 service 层；这里只发命令 + 提示
+                    blocklist.remove(app.packageName)
+                    AppLog.toastOnMain("已从黑名单移除「${app.name}」")
+                },
+                onClear = { blocklist.clear() },
+                onBackupsDeleted = {
+                    // 备份数变了；只在备份里存在的应用删完要消失，整表重读
+                    viewModel.refreshBackupInfo()
+                    viewModel.loadList(scrollToTop = false)
+                },
+                onBack = {
+                    route = AppRoute.LIST
+                }
             )
 
             AppRoute.BATCH -> BackupBatchScreen(
@@ -549,6 +579,12 @@ fun AppListScreen(
                         },
                         onManageBackup = if (tab.isTargetList) {
                             { openBatch(BackupBatchMode.MANAGE, tab) }
+                        } else {
+                            null
+                        },
+                        // 黑名单是应用概念，只挂在应用页
+                        onOpenBlocklist = if (tab == HomeTab.APPS) {
+                            { route = AppRoute.BLOCKLIST }
                         } else {
                             null
                         },
@@ -753,6 +789,7 @@ private enum class AppRoute(val depth: Int) {
     ABOUT(1),
     OPEN_SOURCE(2),
     BATCH(1),
+    BLOCKLIST(1),
     DETAIL(2)
 }
 

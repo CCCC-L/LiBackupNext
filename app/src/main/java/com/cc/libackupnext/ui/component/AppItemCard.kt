@@ -88,7 +88,8 @@ fun AppItemCard(
                 tone = if (dimmed) RowTone.Missing else tone,
                 title = AnnotatedString(title),
                 subtitle = AnnotatedString(subtitle),
-                caption = AnnotatedString(bottomText),
+                // 空串表示没有脚注，行高一起收掉
+                caption = bottomText.takeIf { it.isNotEmpty() }?.let(::AnnotatedString),
                 subtitleColor = subtitleColor,
                 captionColor = bottomTextColor,
                 titleLeading = if (frozen) {

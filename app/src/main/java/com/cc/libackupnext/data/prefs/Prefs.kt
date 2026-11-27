@@ -173,6 +173,25 @@ interface BackupPrefs : RestorePrefs {
 }
 
 /**
+ * 黑名单：排除在列表和备份之外的应用，只按包名记，不分用户。
+ *
+ * 单独一个接口而不是塞进 [ViewPrefs]：语义比界面偏好重，备份侧也要看它。
+ */
+interface BlocklistPrefs {
+
+    /** 被排除的包名。改了就发新值，列表据此当场收窄。 */
+    val keys: StateFlow<Set<String>>
+
+    /** 批量加入；一次写盘，不按个循环。 */
+    fun addAll(packageNames: Collection<String>)
+
+    fun remove(packageName: String)
+
+    /** 清空整个黑名单。 */
+    fun clear()
+}
+
+/**
  * 未完成批次（跨应用重启保留）。
  *
  * 单独一个接口而不是塞进 [BackupPrefs]：它是**缓存**不是配置，

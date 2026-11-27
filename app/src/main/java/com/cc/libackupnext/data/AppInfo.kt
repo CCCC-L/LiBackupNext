@@ -31,6 +31,10 @@ data class AppInfo(
 /** 文件备份的伪应用：packageName 就是目录的绝对路径。 */
 val AppInfo.isDirectory: Boolean get() = packageName.startsWith('/')
 
+/** 名称或包名包含 [query]（忽略大小写）；应用页、批量页、黑名单页共用这一条。 */
+fun AppInfo.matchesQuery(query: String): Boolean =
+    name.contains(query, ignoreCase = true) || packageName.contains(query, ignoreCase = true)
+
 /**
  * 备份里的版本和当前装的版本是否不一致（备份过之后应用又更新过）。
  * 任一侧拿不到版本都算「比不出来」，返回 fals

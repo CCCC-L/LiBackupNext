@@ -2,14 +2,18 @@ package com.cc.libackupnext.service.di
 
 import android.app.Application
 import com.cc.libackupnext.data.prefs.BackupPrefs
+import com.cc.libackupnext.data.prefs.BlocklistPrefs
 import com.cc.libackupnext.data.prefs.PendingBatchStore
 import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.data.prefs.RepoPrefs
 import com.cc.libackupnext.data.prefs.SharedBackupPrefs
+import com.cc.libackupnext.data.prefs.SharedBlocklistPrefs
 import com.cc.libackupnext.data.prefs.SharedPendingBatchStore
 import com.cc.libackupnext.data.prefs.SharedRepoPrefs
 import com.cc.libackupnext.data.prefs.SharedViewPrefs
 import com.cc.libackupnext.data.prefs.ViewPrefs
+import com.cc.libackupnext.service.blocklist.Blocklist
+import com.cc.libackupnext.service.blocklist.PrefsBlocklist
 import com.cc.libackupnext.service.rclone.RcloneClient
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.DirectoryBrowser
@@ -73,6 +77,12 @@ class AppContainer(private val app: Application) {
 
     /** 未完成批次缓存。 */
     val pendingBatch: PendingBatchStore by lazy { SharedPendingBatchStore(app) }
+
+    /** 黑名单存储，只有 [blocklist] 该拿到它。 */
+    private val blocklistPrefs: BlocklistPrefs by lazy { SharedBlocklistPrefs(app) }
+
+    /** 黑名单：应用列表过滤和加入都走它。 */
+    val blocklist: Blocklist by lazy { PrefsBlocklist(blocklistPrefs) }
 
     // ==================== 仓库访问 ====================
 
