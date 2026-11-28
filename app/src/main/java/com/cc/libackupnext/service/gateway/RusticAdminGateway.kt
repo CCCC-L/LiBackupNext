@@ -45,7 +45,7 @@ internal class RusticAdminGateway(
      * 校验候选仓库：先查目录结构，再决定建库还是打开。
      *
      * 必须在 open 之前判：缺 keys 的 open 会报 C002（密码错），用户会以为自己记错了。
-     * @param allowInit 只有新建才允许建库；切换 / 编辑传 false，别在错误的位置建新仓库。
+     * @param allowInit 允许在空目录建库：新建/编辑传 true；切换已有仓库传 false
      */
     private suspend fun verifyRepository(
         path: String,
@@ -145,7 +145,7 @@ internal class RusticAdminGateway(
     private fun incompleteRepository(): Throwable =
         BackendFailureException(FailureReason.REPO_INCOMPLETE.text)
 
-    /** 切换 / 编辑时指向了一个空目录：这里不是仓库，绝不能顺手建一个新的。 */
+    /** 切换已有仓库时指向了空目录：这里不是仓库，绝不能顺手建一个新的。 */
     private fun notARepository(): Throwable =
         BackendFailureException("这个目录不是 rustic 仓库")
 
@@ -221,8 +221,8 @@ internal class RusticAdminGateway(
         } else EMPTY_REQUEST
         val savedOptions = if (remote == null) options else EMPTY_REQUEST
         val isCurrent = old.location == repoPrefs.location
-        // 编辑已保存的仓库：不允许建库（改地址 / 改密码不该产生新仓库）
-        return verifyRepository(location, password, options, allowInit = false).onSuccess {
+        // 编辑已保存的仓库：目录改到空目录时按用户的选择就地建库，旧地址的数据不会跟着搬。
+        return verifyRepository(location, password, options, allowInit = true).onSuccess {
             repoPrefs.replaceSavedRepo(
                 old.location,
                 SavedRepo.of(location, password, remote, form.name)
