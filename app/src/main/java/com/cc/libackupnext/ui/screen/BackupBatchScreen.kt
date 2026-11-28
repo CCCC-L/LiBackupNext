@@ -752,11 +752,18 @@ fun BackupBatchScreen(
 
     fun startDelete(resume: Boolean = false) {
         val (items, _) = resolveBatch(BatchAction.DELETE, resume) ?: return
+        // 锁定的删不掉：整项跳过，别让它以「失败」的样子出现在结果里
+        val (locked, deletable) = items.partition { it.entry?.locked == true }
+        if (locked.isNotEmpty()) {
+            AppLog.toastOnMain("${locked.size} 个应用的备份已锁定，已跳过")
+        }
+        if (deletable.isEmpty()) return
+
         runBatch(
             title = "正在删除",
             doneTitle = "删除成功",
             isRestore = false,
-            list = items,
+            list = deletable,
             stepsOf = { emptyList() }
         ) { item, _ ->
             val entry = item.entry
@@ -775,13 +782,19 @@ fun BackupBatchScreen(
 
     fun startOverwrite(resume: Boolean = false) {
         val (items, operationId) = resolveBatch(BatchAction.OVERWRITE, resume) ?: return
+        // 覆盖要删旧快照，锁定的删不掉：整项跳过，别跑到一半才报错
+        val (locked, overwritable) = items.partition { it.entry?.locked == true }
+        if (locked.isNotEmpty()) {
+            AppLog.toastOnMain("${locked.size} 个应用的备份已锁定，已跳过")
+        }
+        if (overwritable.isEmpty()) return
         val batchId = operationId.toString()
 
         runBatch(
             title = "正在覆盖备份",
             doneTitle = "覆盖成功",
             isRestore = false,
-            list = items,
+            list = overwritable,
             stepsOf = { item -> planner.backupSteps(item.kinds) },
             onFinished = { successCount ->
                 if (successCount > 0) writer.exportSelfApk()

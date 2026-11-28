@@ -41,10 +41,26 @@ data class ListSnapshotsRequest(@SerialName("package_name") val packageName: Str
 @Serializable
 data class DeleteSnapshotsRequest(val ids: List<String>)
 
+/** 删除结果：`skipped` 是被锁定拦下、没删掉的快照数。 */
+@Serializable
+data class DeleteSnapshotsResponse(
+    val ok: Boolean = false,
+    val skipped: Int = 0,
+    val error: String? = null,
+    val reason: String? = null
+)
+
 @Serializable
 data class UpdateDescriptionRequest(
     val ids: List<String>,
     val description: String? = null
+)
+
+/** 加锁 / 解锁：锁状态写进快照自带的 `delete` 字段，改完 id 会变。 */
+@Serializable
+data class SetSnapshotLockRequest(
+    val ids: List<String>,
+    val locked: Boolean
 )
 
 @Serializable
@@ -187,7 +203,8 @@ data class SnapshotDto(
     val tags: String = "",
     val time: Long = 0,
     val size: Long = 0,
-    val description: String? = null
+    val description: String? = null,
+    val locked: Boolean = false
 )
 
 @Serializable
@@ -203,7 +220,8 @@ data class ListSnapshotsResponse(
 data class OverviewSnapshotDto(
     val id: String = "",
     val label: String = "",
-    val size: Long = 0
+    val size: Long = 0,
+    val locked: Boolean = false
 )
 
 /** Rust 的 PackageOverview。 */

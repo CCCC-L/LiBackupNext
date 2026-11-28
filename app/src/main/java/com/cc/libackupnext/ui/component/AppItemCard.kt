@@ -38,6 +38,8 @@ fun AppItemCard(
     trailingContent: (@Composable () -> Unit)? = null,
     /** 标题文字后面的附加内容（如「当前使用中」标签），默认没有。 */
     titleTrailing: (@Composable () -> Unit)? = null,
+    /** 标题开头的附加内容（如锁图标），和冻结雪花共用同一个位置。 */
+    titleLeading: (@Composable () -> Unit)? = null,
     /** 信息密度：主列表 [RowTextDensity.Regular]，详情页的备份记录行 [RowTextDensity.Dense]。 */
     density: RowTextDensity = RowTextDensity.Regular,
     /** 目标状态：系统应用的标题标红。目标不存在由 [dimmed] 表达，不用再传。 */
@@ -92,10 +94,14 @@ fun AppItemCard(
                 caption = bottomText.takeIf { it.isNotEmpty() }?.let(::AnnotatedString),
                 subtitleColor = subtitleColor,
                 captionColor = bottomTextColor,
-                titleLeading = if (frozen) {
+                // 雪花和外部图标共用标题前位置，都有时雪花在前
+                titleLeading = if (frozen || titleLeading != null) {
                     {
-                        FrozenSnowflake()
-                        Spacer(modifier = Modifier.width(4.dp))
+                        if (frozen) {
+                            FrozenSnowflake()
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        titleLeading?.invoke()
                     }
                 } else {
                     null

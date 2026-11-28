@@ -51,6 +51,7 @@ import com.cc.libackupnext.data.target.ItemAction
 import com.cc.libackupnext.data.target.TargetSpecs
 import com.cc.libackupnext.data.target.TargetViewKind
 import com.cc.libackupnext.service.gateway.BackendErrors
+import com.cc.libackupnext.service.gateway.LOCKED_DELETE_MESSAGE
 import com.cc.libackupnext.service.progress.OperationOutcome
 import com.cc.libackupnext.service.progress.OperationRunner
 import com.cc.libackupnext.ui.AppTopBar
@@ -248,7 +249,10 @@ fun AppBackupScreen(
     }
     var reloadKey by remember { mutableStateOf(0) }
     var editingEntry by remember { mutableStateOf<BackupEntry?>(null) }
-    var managingEntry by remember { mutableStateOf<BackupEntry?>(null) }
+    // 只记时间戳，条目每次从 entries 现取：锁定 / 改备注会换快照 id，
+    // 拿旧对象去删除会打到不存在的 id
+    var managingTime by remember { mutableStateOf<Long?>(null) }
+    var lockBusy by remember { mutableStateOf(false) }
     var managingKinds by remember { mutableStateOf<Set<BackupGroup>>(emptySet()) }
     var confirmDeleteAll by remember { mutableStateOf(false) }
     // 移除文件夹前的确认
@@ -371,7 +375,7 @@ fun AppBackupScreen(
             )
         }
         showBackupOptions = false
-        managingEntry = null
+        managingTime = null
         backupError = null
         backupErrorDetail = null
         connectionInterrupted = false
@@ -469,8 +473,12 @@ fun AppBackupScreen(
             AppLog.toastOnMain("请先勾选要删除的内容")
             return
         }
+        if (entry.locked) {
+            AppLog.toastOnMain(LOCKED_DELETE_MESSAGE)
+            return
+        }
 
-        managingEntry = null
+        managingTime = null
         scope.launch {
             KeepAwake.acquire(context)
             try {
@@ -486,6 +494,40 @@ fun AppBackupScreen(
                     }
             } finally {
                 KeepAwake.release()
+            }
+        }
+    }
+
+    /** 锁定 / 解锁这条备份。改完快照 id 会变，成功后必须重读列表。 */
+    fun toggleLock(entry: BackupEntry) {
+        if (lockBusy) return
+        val toLock = !entry.locked
+
+        scope.launch {
+            lockBusy = true
+            try {
+                writer.setEntryLock(entry, toLock)
+                    .onSuccess {
+                        AppLog.toastOnMain(if (toLock) "已锁定" else "已解锁")
+                        val fresh = withContext(Dispatchers.IO) {
+                            reader.loadEntries(displayApp.packageName, displayApp.name)
+                        }.getOrNull()
+                        if (fresh == null) {
+                            // 锁写进去了但列表没读回来：关掉弹窗，别对着旧 id 操作
+                            managingTime = null
+                            reloadKey++
+                        } else {
+                            entries = fresh
+                        }
+                    }
+                    .onFailure {
+                        AppLog.e("锁定", "修改锁定状态失败", it)
+                        AppLog.toastOnMain(
+                            "${if (toLock) "锁定" else "解锁"}失败：${it.message ?: "未知错误"}"
+                        )
+                    }
+            } finally {
+                lockBusy = false
             }
         }
     }
@@ -534,7 +576,7 @@ fun AppBackupScreen(
             )
         }
 
-        managingEntry = null
+        managingTime = null
         backupSteps.value = planner.restoreSteps(entry, groups)
         val steps = backupSteps.value
 
@@ -770,7 +812,7 @@ fun AppBackupScreen(
                 },
                 onManage = {
                     managingKinds = entry.availableKinds.toSet()
-                    managingEntry = entry
+                    managingTime = entry.time
                 }
             )
         }
@@ -830,20 +872,25 @@ fun AppBackupScreen(
         )
     }
 
+    // 每次渲染都从 entries 现取：锁定 / 改备注后快照 id 变了，手里那份对象已经过期
+    val managingEntry = managingTime?.let { time -> entries.firstOrNull { it.time == time } }
     managingEntry?.let { entry ->
         BackupManageDialog(
             entry = entry,
             target = target,
             isVersionChanged = displayApp.isVersionChangedFrom(entry.version, isInstalled),
             canOverwrite = planner.canOverwrite(isInstalled),
+            locked = entry.locked,
+            lockBusy = lockBusy,
             checkedKinds = managingKinds,
             onCheckedChange = { kind, checked ->
                 managingKinds = if (checked) managingKinds + kind else managingKinds - kind
             },
             onDismiss = {
-                managingEntry = null
+                managingTime = null
                 doubleClickGuard.reset()
             },
+            onToggleLock = { toggleLock(entry) },
             onOverwrite = {
                 if (doubleClickGuard.consume("overwrite")) overwriteSelected(entry)
             },

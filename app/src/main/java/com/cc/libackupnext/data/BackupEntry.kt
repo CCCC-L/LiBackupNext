@@ -25,6 +25,12 @@ data class BackupEntry(
     val ids: List<String> get() = snapshots.map { it.id }
 
     /**
+     * 这条备份被锁定：不会被删除，也不参与「最大备份数」清理。
+     * 用 `any`：写入中途失败留下「半锁」时，宁可多保护。
+     */
+    val locked: Boolean get() = snapshots.any { it.locked }
+
+    /**
      * 这条备份里真正可勾选的单位。
      *
      * 应用条目里没有 dir 快照、目录条目里没有 apk/user/data，靠「有没有快照」自然过滤掉。

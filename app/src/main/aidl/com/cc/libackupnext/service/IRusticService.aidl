@@ -69,6 +69,14 @@ interface IRusticService {
    */
   String updateDescription(String request);
 
+  /**
+   * 锁定 / 解锁一批快照：写快照自带的 `delete: never` 字段。
+   * 改完快照 id 会变，调用方要重读列表。
+   *
+   * @param request JSON：{ids:[...], locked:true|false}
+   */
+  String setSnapshotLock(String request);
+
    /**
    * 把单个快照恢复到指定目录（导出图标这类小文件用）。
    *

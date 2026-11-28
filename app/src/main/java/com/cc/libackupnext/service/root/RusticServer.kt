@@ -100,6 +100,9 @@ object RusticServer {
      */
     private external fun nativeUpdateDescription(buffer: ByteBuffer): Int
 
+    /** 锁定 / 解锁一批快照（写快照自带的 `delete` 字段）。 */
+    private external fun nativeSetSnapshotLock(buffer: ByteBuffer): Int
+
     /** 删除一批快照。 */
     private external fun nativeDeleteSnapshots(buffer: ByteBuffer): Int
 
@@ -235,6 +238,9 @@ object RusticServer {
 
         override fun updateDescription(request: String): String =
             runSimple(request, ::nativeUpdateDescription, "修改备注失败")
+
+        override fun setSnapshotLock(request: String): String =
+            runSimple(request, ::nativeSetSnapshotLock, "锁定失败")
 
         override fun prune(request: String): String =
             runSimple(request, ::nativePrune, "回收空间失败")

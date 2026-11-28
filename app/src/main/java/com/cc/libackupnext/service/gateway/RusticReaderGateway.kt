@@ -73,7 +73,8 @@ internal class RusticReaderGateway(
                             tags = item.tags,
                             time = item.time,
                             size = snapshot.size,
-                            description = description
+                            description = description,
+                            locked = snapshot.locked
                         )
                     },
                     hasApk = item.hasApk,
@@ -115,7 +116,8 @@ internal class RusticReaderGateway(
                     tags = item.tags,
                     time = item.time,
                     size = item.size,
-                    description = item.description?.takeIf { it.isNotBlank() }
+                    description = item.description?.takeIf { it.isNotBlank() },
+                    locked = item.locked
                 )
             })
         } catch (t: Throwable) {

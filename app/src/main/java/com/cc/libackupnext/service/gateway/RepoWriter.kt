@@ -9,6 +9,15 @@ import com.cc.libackupnext.data.SnapshotOverride
 import com.cc.libackupnext.data.AppInfo
 import com.cc.libackupnext.data.BackupProgress
 
+/** 「删除全部」的结果：删掉的快照数 + 因锁定保留的**备份条数**。 */
+data class DeletionResult(
+    val deleted: Int,
+    val keptLocked: Int
+)
+
+/** 锁定的备份不能删：删除和覆盖两个入口共用这条规则。 */
+const val LOCKED_DELETE_MESSAGE = "已锁定的备份不能删除，请先解锁"
+
 /**
  * 仓库的**写**访问。
  *
@@ -60,14 +69,17 @@ interface RepoWriter {
     /** 删除一批快照（按 id）。 */
     suspend fun deleteSnapshots(ids: List<String>): Result<Unit>
 
-    /** 删除一行里勾选的快照。 */
+    /** 删除一行里勾选的快照。锁定的行直接失败，不会删掉一部分。 */
     suspend fun deleteSelected(entry: BackupEntry, groups: Set<BackupGroup>): Result<Unit>
 
-    /** 删除某个包下的所有快照（含图标快照），返回删除数量。 */
-    suspend fun deleteAll(packageName: String): Result<Int>
+    /** 删除某个包下的所有快照（含图标快照）；锁定的备份保留并计数。 */
+    suspend fun deleteAll(packageName: String): Result<DeletionResult>
 
     /** 修改一行里所有快照的备注；description 为 null 表示移除。 */
     suspend fun updateEntryDescription(entry: BackupEntry, description: String?): Result<Unit>
+
+    /** 锁定 / 解锁一行备份。改完快照 id 会变，调用方必须重读列表。 */
+    suspend fun setEntryLock(entry: BackupEntry, locked: Boolean): Result<Unit>
 
     /**
      * 整理仓库：先回收孤儿图标，再 prune 释放已删快照占用的空间。

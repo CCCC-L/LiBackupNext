@@ -8,14 +8,17 @@ import com.cc.libackupnext.data.BackupProgress
 import com.cc.libackupnext.data.BackupRequest
 import com.cc.libackupnext.data.BackupSnapshot
 import com.cc.libackupnext.data.BackupTarget
+import com.cc.libackupnext.data.Retention
 import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.SnapshotOverride
 import com.cc.libackupnext.data.json.BackupOptions
 import com.cc.libackupnext.data.json.CleanupResponse
 import com.cc.libackupnext.data.json.DeleteSnapshotsRequest
+import com.cc.libackupnext.data.json.DeleteSnapshotsResponse
 import com.cc.libackupnext.data.json.EstimateResponse
 import com.cc.libackupnext.data.json.RestoreKindItem
 import com.cc.libackupnext.data.json.RestoreSnapshotsRequest
+import com.cc.libackupnext.data.json.SetSnapshotLockRequest
 import com.cc.libackupnext.data.json.SnapshotOverrideDto
 import com.cc.libackupnext.data.json.UpdateDescriptionRequest
 import com.cc.libackupnext.data.kind
@@ -169,17 +172,29 @@ internal class RusticWriterGateway(
             // 覆盖备份：新的写成功了再删旧的
             if (deleteIds.isNotEmpty()) {
                 val deleteRequest = DeleteSnapshotsRequest(ids = deleteIds)
-                val deleteFailure = parseRusticReply(
-                    session.remote.call {
-                        session.service().deleteSnapshots(deleteRequest.toJsonText())
-                    }
-                )
+                val raw = session.remote.call {
+                    session.service().deleteSnapshots(deleteRequest.toJsonText())
+                }
+                val deleteFailure = parseRusticReply(raw)
                 if (deleteFailure != null) {
                     AppLog.finishOperation(
                         op, "backup", request.packageName, startedAt,
                         "failed: 删除旧快照 ${deleteFailure.message}"
                     )
                     return@withContext Result.failure(session.remote.error(deleteFailure))
+                }
+                // 正常在 usecase 就拦住了；走到这里说明列表是旧的，必须报出来
+                val skipped = runCatching {
+                    raw.parseJson<DeleteSnapshotsResponse>().skipped
+                }.getOrDefault(0)
+                if (skipped > 0) {
+                    AppLog.finishOperation(
+                        op, "backup", request.packageName, startedAt,
+                        "failed: 旧快照已锁定（skipped=$skipped）"
+                    )
+                    return@withContext Result.failure(
+                        IllegalStateException("旧备份已锁定，覆盖未完成")
+                    )
                 }
             }
 
@@ -295,13 +310,21 @@ internal class RusticWriterGateway(
         withContext(Dispatchers.IO) {
             try {
                 val request = DeleteSnapshotsRequest(ids = ids)
-                val failure = parseRusticReply(
-                    session.remote.call {
-                        session.service().deleteSnapshots(request.toJsonText())
-                    }
-                )
-                if (failure == null) Result.success(Unit)
-                else Result.failure(session.remote.error(failure))
+                val raw = session.remote.call {
+                    session.service().deleteSnapshots(request.toJsonText())
+                }
+                parseRusticReply(raw)?.let { failure ->
+                    return@withContext Result.failure(session.remote.error(failure))
+                }
+                // 上层已经过滤过，走到这里说明列表是旧的（别的设备刚锁过）
+                val skipped = runCatching {
+                    raw.parseJson<DeleteSnapshotsResponse>().skipped
+                }.getOrDefault(0)
+                if (skipped > 0) {
+                    Result.failure(IllegalStateException("有 $skipped 个快照已锁定，未删除"))
+                } else {
+                    Result.success(Unit)
+                }
             } catch (t: Throwable) {
                 AppLog.e(TAG, "deleteSnapshots failed", t)
                 Result.failure(t)
@@ -312,6 +335,9 @@ internal class RusticWriterGateway(
         entry: BackupEntry,
         groups: Set<BackupGroup>
     ): Result<Unit> {
+        // 锁定是整行的：要么全删，要么一个都不删
+        if (entry.locked) return Result.failure(IllegalStateException(LOCKED_DELETE_MESSAGE))
+
         val ids = entry.selectedSnapshots(groups).map { it.id }
         if (ids.isEmpty()) {
             return Result.failure(IllegalStateException("请先勾选要删除的内容"))
@@ -319,16 +345,22 @@ internal class RusticWriterGateway(
         return deleteSnapshots(ids)
     }
 
-    override suspend fun deleteAll(packageName: String): Result<Int> {
+    override suspend fun deleteAll(packageName: String): Result<DeletionResult> {
         // 按包名查（rustic 侧按 label 前缀过滤），不要拿全量列表自己筛：
         // 全量列表有条数上限，备份次数多了会漏掉老快照，导致「删不干净」
         val snapshots = reader.listSnapshots(packageName).getOrElse {
             return Result.failure(it)
         }
 
-        if (snapshots.isEmpty()) return Result.success(0)
+        if (snapshots.isEmpty()) return Result.success(DeletionResult(0, 0))
 
-        return deleteSnapshots(snapshots.map { it.id }).map { snapshots.size }
+        val deletable = snapshots.filterNot { it.locked }
+        // 按「行」报数：一行好几个快照，报快照数会让人以为是好几条备份
+        val keptLocked = Retention.rows(snapshots).count { it.locked }
+        if (deletable.isEmpty()) return Result.success(DeletionResult(0, keptLocked))
+
+        return deleteSnapshots(deletable.map { it.id })
+            .map { DeletionResult(deletable.size, keptLocked) }
     }
 
     override suspend fun updateEntryDescription(
@@ -347,6 +379,30 @@ internal class RusticWriterGateway(
             }
         } catch (t: Throwable) {
             AppLog.e(TAG, "updateEntryDescription failed", t)
+            Result.failure(t)
+        }
+    }
+
+    override suspend fun setEntryLock(
+        entry: BackupEntry,
+        locked: Boolean
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val ids = entry.snapshots.map { it.id }
+        if (ids.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("没有可锁定的快照"))
+        }
+        try {
+            val request = SetSnapshotLockRequest(ids = ids, locked = locked)
+            val failure = parseRusticReply(
+                session.remote.call { session.service().setSnapshotLock(request.toJsonText()) }
+            )
+            if (failure == null) {
+                Result.success(Unit)
+            } else {
+                Result.failure(session.remote.error(failure))
+            }
+        } catch (t: Throwable) {
+            AppLog.e(TAG, "setEntryLock failed", t)
             Result.failure(t)
         }
     }

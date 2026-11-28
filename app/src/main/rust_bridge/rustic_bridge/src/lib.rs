@@ -31,7 +31,7 @@ use rustic_core::{
     ProgressBars, ProgressType, Repository, RepositoryBackends, RepositoryOptions, RusticProgress,
     SnapshotOptions, StringList,
 };
-use rustic_core::repofile::SnapshotFile;
+use rustic_core::repofile::{DeleteOption, SnapshotFile};
 use rustic_core::repofile::NodeType;
 use rustic_core::{LimitOption, PruneOptions};
 // ErrorReportingBackend 委托读写的类型。0.14 起 backend / id 是 pub(crate)，只能从根部导入。
@@ -232,6 +232,13 @@ struct DeleteRequest {
     ids: Vec<String>,
 }
 
+/// 加锁 / 解锁：写快照自带的 `delete` 字段（`never` = 永不删除）。
+#[derive(Deserialize)]
+struct SetLockRequest {
+    ids: Vec<String>,
+    locked: bool,
+}
+
 #[derive(Deserialize)]
 struct RestoreItem {
     id: String,
@@ -259,6 +266,13 @@ struct SnapshotInfo {
     size: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
+    /// 带 `delete: never`：任何删除路径都删不掉
+    locked: bool,
+}
+
+/// 锁就是 rustic 自己的 remove-protection 标记，不是另加的字段。
+fn is_locked(snapshot: &SnapshotFile) -> bool {
+    snapshot.delete == DeleteOption::Never
 }
 
 #[derive(Serialize)]
@@ -872,6 +886,7 @@ fn list_snapshots(request: &ListRequest) -> Result<Vec<SnapshotInfo>, Failure> {
                 .map(|summary| summary.total_bytes_processed)
                 .unwrap_or(0),
             description: snap.description.clone(),
+            locked: is_locked(&snap),
         })
         .collect();
 
@@ -1375,6 +1390,43 @@ fn write_list_response(ptr: *mut u8, capacity: usize, response: ListResponse) {
     }
 }
 
+/// 只回跳过几条、不回 id：几百个 id 会撑爆 64KB 的帧，上层只要知道有没有东西被留下。
+#[derive(Serialize)]
+struct DeleteResponse {
+    ok: bool,
+    skipped: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl DeleteResponse {
+    fn ok(skipped: u32) -> Self {
+        Self {
+            ok: true,
+            skipped,
+            error: None,
+            reason: None,
+        }
+    }
+
+    fn err(failure: Failure) -> Self {
+        Self {
+            ok: false,
+            skipped: 0,
+            reason: failure.reason_wire(),
+            error: Some(failure.message),
+        }
+    }
+}
+
+fn write_delete_response(ptr: *mut u8, capacity: usize, response: DeleteResponse) {
+    if let Ok(json) = serde_json::to_vec(&response) {
+        write_frame_at(ptr, capacity, 0, &json);
+    }
+}
+
 // ==================== 仓库写访问闸门 ====================
 
 /// 仓库内容的**写**访问闸门。
@@ -1413,6 +1465,8 @@ struct OverviewSnapshot {
     id: String,
     label: String,
     size: u64,
+    /// 批量页据此跳过删除
+    locked: bool,
 }
 
 /// 一个包的备份概况：备份次数 + 最近一次备份 + 最新 apk 快照的信息。
@@ -1533,6 +1587,7 @@ fn build_overview() -> Result<Vec<PackageOverview>, Failure> {
                     .as_ref()
                     .map(|summary| summary.total_bytes_processed)
                     .unwrap_or(0),
+                locked: is_locked(snapshot),
             })
             .collect::<Vec<_>>();
 
@@ -1702,6 +1757,96 @@ fn update_descriptions(request: &UpdateDescriptionRequest) -> Result<(), Failure
     result
 }
 
+/// `RusticServer.nativeSetSnapshotLock(buffer: ByteBuffer): Int`
+///
+/// 请求：`{"ids":["..."],"locked":true|false}`
+#[no_mangle]
+pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeSetSnapshotLock<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    buffer: JByteBuffer<'local>,
+) -> jint {
+    let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
+        let ptr = env.get_direct_buffer_address(&buffer)?;
+        let capacity = env.get_direct_buffer_capacity(&buffer)?;
+
+        if ptr.is_null() || capacity <= 4 {
+            return Ok(2);
+        }
+
+        Ok(handle_set_lock(ptr, capacity))
+    });
+
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+fn handle_set_lock(ptr: *mut u8, capacity: usize) -> jint {
+    let request = match read_frame_at(ptr, capacity, 0).and_then(|bytes| {
+        serde_json::from_slice::<SetLockRequest>(&bytes).map_err(|e| Failure::app(e.to_string()))
+    }) {
+        Ok(request) => request,
+        Err(message) => {
+            write_response(ptr, capacity, &BridgeResponse::err(message));
+            return 1;
+        }
+    };
+
+    match set_snapshot_lock(&request) {
+        Ok(()) => {
+            write_response(ptr, capacity, &BridgeResponse::ok());
+            0
+        }
+        Err(message) => {
+            write_response(ptr, capacity, &BridgeResponse::err(message));
+            1
+        }
+    }
+}
+
+/// 打上 / 摘掉「永不删除」标记。和改备注同一条路：id 是内容哈希，只能存新删旧；
+/// 快照只有一两 KB 元数据，pack 一个字节不动。
+fn set_snapshot_lock(request: &SetLockRequest) -> Result<(), Failure> {
+    let _gate = enter_write_gate();
+
+    if request.ids.is_empty() {
+        return Ok(());
+    }
+
+    let repository = open_repo_cached()?;
+
+    let mut snapshots = repository
+        .get_snapshots(&request.ids)
+        .map_err(|e| describe_error(&e))?;
+
+    if snapshots.is_empty() {
+        return Err(Failure::app("snapshot not found"));
+    }
+
+    // 先记住旧 id：改完 delete 就是新 id，存完要把旧的删掉
+    let old_ids = snapshots.iter().map(|snap| snap.id).collect::<Vec<_>>();
+    let target = if request.locked {
+        DeleteOption::Never
+    } else {
+        DeleteOption::NotSet
+    };
+
+    for snapshot in &mut snapshots {
+        snapshot.delete.clone_from(&target);
+    }
+
+    repository
+        .save_snapshots(snapshots)
+        .map_err(|e| describe_error(&e))?;
+
+    let result = repository
+        .delete_snapshots(&old_ids)
+        .map_err(|e| describe_error(&e));
+
+    // 锁状态在快照文件里，id 也换了，缓存里那份已经过期
+    invalidate_indexed_repo();
+    result
+}
+
 /// 简单的 JNI 包装：取缓冲区地址和容量，交给具体实现。
 fn run_simple<'local>(
     mut env: EnvUnowned<'local>,
@@ -1741,23 +1886,27 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
         };
 
         match delete_snapshots(&request) {
-            Ok(()) => {
-                write_response(ptr, capacity, &BridgeResponse::ok());
+            Ok(skipped) => {
+                write_delete_response(ptr, capacity, DeleteResponse::ok(skipped));
                 0
             }
-            Err(message) => {
-                write_response(ptr, capacity, &BridgeResponse::err(message));
+            Err(failure) => {
+                write_delete_response(ptr, capacity, DeleteResponse::err(failure));
                 1
             }
         }
     })
 }
 
-fn delete_snapshots(request: &DeleteRequest) -> Result<(), Failure> {
+/// 删除一批快照，返回因为锁定而没删的数量。
+///
+/// 锁定判定只在这里做：`delete: never` 是数据完整性约束，所有删除路径
+/// （含覆盖备份的收尾）都绕不过去；上层只负责提前把按钮置灰。
+fn delete_snapshots(request: &DeleteRequest) -> Result<u32, Failure> {
     let _gate = enter_write_gate();
 
     if request.ids.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
     // 快照删掉后索引里的引用也变了，缓存必须作废
@@ -1765,21 +1914,33 @@ fn delete_snapshots(request: &DeleteRequest) -> Result<(), Failure> {
 
     let repository = open_repo_cached()?;
 
+    let mut skipped = 0u32;
     let ids = repository
         .get_snapshots(&request.ids)
         .map_err(|e| describe_error(&e))?
         .into_iter()
-        .map(|snap| snap.id)
+        .filter_map(|snap| {
+            if is_locked(&snap) {
+                skipped += 1;
+                None
+            } else {
+                Some(snap.id)
+            }
+        })
         .collect::<Vec<_>>();
 
-    let result = repository
-        .delete_snapshots(&ids)
-        .map_err(|e| describe_error(&e));
+    let result = if ids.is_empty() {
+        Ok(())
+    } else {
+        repository
+            .delete_snapshots(&ids)
+            .map_err(|e| describe_error(&e))
+    };
 
     // 结束时再失效一次：删除期间如果有 listSnapshots 把「删之前的索引」缓存进来，
     // 之后 10 分钟内都会看到已经删掉的快照
     invalidate_indexed_repo();
-    result
+    result.map(|()| skipped)
 }
 
 // ==================== 清理孤儿图标 ====================
@@ -4043,5 +4204,96 @@ mod tests {
         let text = found.expect("没有找到字节进度帧");
         assert!(text.contains(r#""stage":"data""#), "{text}");
         assert!(text.contains(r#""current":250"#), "{text}");
+    }
+
+    /// 锁定 = `delete: never`：加锁后删除被拒、解锁后能删。顺带钉住
+    /// 「加锁不改数量、id 必变」—— 谁想省掉这次重写，先看这条。
+    #[test]
+    fn locked_snapshot_cannot_be_deleted() {
+        let base = std::env::temp_dir().join(format!("rustic-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let repo_dir = base.join("repo");
+        let src = base.join("src");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+
+        let repo = repo_dir.to_string_lossy().to_string();
+        let _guard = setup_repo(&repo);
+
+        let request = BackupRequest {
+            items: vec![BackupItem {
+                stage: "apk".to_string(),
+                label: "com.lock:apk".to_string(),
+                tags: vec![
+                    "com.lock".to_string(),
+                    "1.0.0".to_string(),
+                    "owner".to_string(),
+                    "1700000000000".to_string(),
+                ],
+                sources: vec![src.to_string_lossy().to_string()],
+                as_path: Some("com.lock".to_string()),
+                skip_reason: None,
+                description: None,
+                parent: None,
+                excludes: Vec::new(),
+                ignore_inode: false,
+            }],
+            excludes: Vec::new(),
+            batch: None,
+        };
+
+        let mut buffer = vec![0u8; 576 * 1024];
+        let progress = Arc::new(ProgressCtx::new(buffer.as_mut_ptr(), buffer.len()));
+        backup_repo(&request, progress).expect("backup 应该成功");
+
+        let list = || {
+            super::list_snapshots(&super::ListRequest {
+                package_name: "com.lock".to_string(),
+            })
+            .expect("查询应该成功")
+        };
+
+        let before = list();
+        assert_eq!(before.len(), 1);
+        assert!(!before[0].locked, "刚备份的快照不应该带锁");
+        let original_id = before[0].id.clone();
+
+        super::set_snapshot_lock(&super::SetLockRequest {
+            ids: vec![original_id.clone()],
+            locked: true,
+        })
+        .expect("加锁应该成功");
+
+        let locked = list();
+        assert_eq!(locked.len(), 1, "加锁不该改变快照数量");
+        assert!(locked[0].locked, "加锁后应该标记为 locked");
+        assert_ne!(locked[0].id, original_id, "改锁状态必然换 id");
+
+        let skipped = super::delete_snapshots(&super::DeleteRequest {
+            ids: vec![locked[0].id.clone()],
+        })
+        .expect("删除请求本身应该成功返回");
+        assert_eq!(skipped, 1, "锁定的快照应该被跳过");
+        assert_eq!(list().len(), 1, "锁定的快照必须还在");
+
+        super::set_snapshot_lock(&super::SetLockRequest {
+            ids: vec![locked[0].id.clone()],
+            locked: false,
+        })
+        .expect("解锁应该成功");
+
+        let unlocked = list();
+        assert!(!unlocked[0].locked, "解锁后不该再带锁");
+
+        let skipped = super::delete_snapshots(&super::DeleteRequest {
+            ids: vec![unlocked[0].id.clone()],
+        })
+        .expect("删除应该成功");
+        assert_eq!(skipped, 0, "解锁后不应该有跳过的");
+        assert!(list().is_empty(), "解锁后应该能删掉");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

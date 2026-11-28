@@ -4,8 +4,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -18,6 +20,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.dp
 import com.cc.libackupnext.data.BackupEntry
 import com.cc.libackupnext.ui.component.AppItemCard
+import com.cc.libackupnext.ui.component.LockedIcon
 import com.cc.libackupnext.ui.component.RowTextDensity
 import com.cc.libackupnext.ui.util.formatShortDateTime
 
@@ -55,6 +58,15 @@ fun BackupEntryRow(
             MaterialTheme.colorScheme.onSurfaceVariant
         },
         bottomTextColor = bottomTextColor,
+        // 删除全部 / 自动清理会「莫名留下」某些行，没有行内标记用户无法解释
+        titleLeading = if (entry.locked) {
+            {
+                LockedIcon()
+                Spacer(Modifier.width(4.dp))
+            }
+        } else {
+            null
+        },
         // 右侧不留卡片内边距，交给下面的可点区域撑到卡片边缘
         endPadding = 0.dp,
         trailingContent = {

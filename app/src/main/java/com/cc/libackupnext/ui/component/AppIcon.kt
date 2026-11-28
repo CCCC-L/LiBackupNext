@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AcUnit
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -84,6 +85,20 @@ fun FrozenSnowflake(modifier: Modifier = Modifier) {
         imageVector = Icons.Default.AcUnit,
         contentDescription = "已冻结",
         tint = if (isDark) Color(0xFF8FB8E8) else Color(0xFF5A8FD6),
+        modifier = modifier.size(14.dp)
+    )
+}
+
+/** 锁的颜色：琥珀橙，不走主题色 —— 免得被当成可点的强调元素。 */
+val LockedTint = Color(0xFFC26603)
+
+/** 备份被锁定时显示在标题前的小锁。 */
+@Composable
+fun LockedIcon(modifier: Modifier = Modifier) {
+    Icon(
+        imageVector = Icons.Default.Lock,
+        contentDescription = "已锁定",
+        tint = LockedTint,
         modifier = modifier.size(14.dp)
     )
 }

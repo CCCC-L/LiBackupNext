@@ -14,6 +14,8 @@ package com.cc.libackupnext.data
  * 2. 最近一次完整备份不会被碎片备份删掉，只会在下一次完整备份到来时让位；
  * 3. 行数上限是**软的** —— 候选全被保护时允许超出（上限 1 时最多「1 次完整 + 每种内容最新一份」）。
  *
+ * 被锁定的行等同于「带未知类型」：无条件保留，行数因此可能超过上限（用户要求的）。
+ *
  * 新增内容类型只需要在 [BackupGroup] 加枚举值：
  * 保护判据读的是 [BackupGroup.covers]，不是写死的类型列表。
  */
@@ -39,6 +41,9 @@ object Retention {
 
         /** 有本版本认不出的快照类型：整行保护，绝不删。 */
         val hasUnknownKind: Boolean = snapshots.any { it.kind() == null }
+
+        /** 被用户锁定：整行保护，绝不删，也不占上限的名额。 */
+        val locked: Boolean = snapshots.any { it.locked }
     }
 
     /**
@@ -69,8 +74,8 @@ object Retention {
 
         for (row in oldestFirst) {
             if (alive.size <= limit) break
-            // 刚写入的那一行、以及带未知类型的那一行，无条件保留
-            if (row.stamp == justWritten || row.hasUnknownKind) continue
+            // 刚写入的那一行、带未知类型的那一行、被锁定的那一行，无条件保留
+            if (row.stamp == justWritten || row.hasUnknownKind || row.locked) continue
 
             // 只有「被更新的某一次备份整行覆盖」才删：
             // 碎片拼起来不算替代 —— 任何一种内容在这个更新备份里缺席，都说明

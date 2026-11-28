@@ -12,6 +12,7 @@ import com.cc.libackupnext.data.UserAccount
 import com.cc.libackupnext.data.dirAppInfo
 import com.cc.libackupnext.data.prefs.RestorePrefs
 import com.cc.libackupnext.service.gateway.DeviceGateway
+import com.cc.libackupnext.service.gateway.DeletionResult
 import com.cc.libackupnext.service.gateway.RepoWriter
 import com.cc.libackupnext.service.media.MediaRescanner
 import com.cc.libackupnext.service.media.RescanResult
@@ -84,7 +85,12 @@ class RestoreUseCaseTest {
             groups: Set<BackupGroup>
         ): Result<Unit> = TODO()
 
-        override suspend fun deleteAll(packageName: String): Result<Int> = TODO()
+        override suspend fun deleteAll(packageName: String): Result<DeletionResult> = TODO()
+
+        override suspend fun setEntryLock(
+            entry: BackupEntry,
+            locked: Boolean
+        ): Result<Unit> = TODO()
         override suspend fun updateEntryDescription(
             entry: BackupEntry,
             description: String?

@@ -129,6 +129,11 @@ internal class DefaultBackupUseCase(
         if (selected.isEmpty()) {
             return Result.failure(IllegalStateException("请先勾选要覆盖的内容"))
         }
+        // 覆盖 = 写新的 + 删旧的，必须在写之前就拒：等 Rust 跳过删除，
+        // 仓库里会同时留下新旧两份同 stamp 的快照
+        if (entry.locked) {
+            return Result.failure(IllegalStateException("已锁定的备份不能覆盖，请先解锁"))
+        }
 
         val overrides = selected.mapNotNull { snapshot ->
             snapshot.kind()?.let {

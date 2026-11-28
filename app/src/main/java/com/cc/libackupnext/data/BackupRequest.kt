@@ -37,7 +37,9 @@ data class BackupSnapshot(
     val tags: String = "",
     val time: Long = 0,
     val size: Long = 0,
-    val description: String? = null
+    val description: String? = null,
+    /** 带 `delete: never`：任何删除路径都删不掉 */
+    val locked: Boolean = false
 )
 
 /**

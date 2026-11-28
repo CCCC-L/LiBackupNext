@@ -14,6 +14,7 @@ import com.cc.libackupnext.data.UserAccount
 import com.cc.libackupnext.data.prefs.BackupPrefs
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.RepoReader
+import com.cc.libackupnext.service.gateway.DeletionResult
 import com.cc.libackupnext.service.gateway.RepoWriter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -131,7 +132,12 @@ class BackupUseCaseTest {
             groups: Set<BackupGroup>
         ): Result<Unit> = TODO()
 
-        override suspend fun deleteAll(packageName: String): Result<Int> = TODO()
+        override suspend fun deleteAll(packageName: String): Result<DeletionResult> = TODO()
+
+        override suspend fun setEntryLock(
+            entry: BackupEntry,
+            locked: Boolean
+        ): Result<Unit> = TODO()
 
         override suspend fun updateEntryDescription(
             entry: BackupEntry,
@@ -275,5 +281,30 @@ class BackupUseCaseTest {
 
         assertTrue(result.isSuccess)
         assertEquals("不该删任何东西", emptyList<String>(), writer.deletedIds)
+    }
+
+    @Test
+    fun `锁定的备份不允许覆盖，一个字节都不写`() = runBlocking {
+        val writer = FakeWriter()
+        val entry = BackupEntry(
+            title = "测试",
+            time = 1,
+            snapshots = listOf(
+                BackupSnapshot(
+                    id = "a",
+                    label = "com.test:apk",
+                    tags = "测试|1.0.0|0|1",
+                    time = 1,
+                    locked = true
+                )
+            )
+        )
+
+        val result = useCase(writer = writer)
+            .overwrite(app(), entry, setOf(BackupGroup.APK))
+
+        assertTrue(result.isFailure)
+        // 必须先拦：等 Rust 跳过删旧快照，仓库里会留下两份同 stamp 的快照
+        assertEquals("锁定后不能覆盖", 0, writer.writeCount)
     }
 }

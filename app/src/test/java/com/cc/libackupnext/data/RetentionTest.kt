@@ -16,12 +16,14 @@ class RetentionTest {
     private fun snap(
         kind: SnapshotKind,
         stamp: Long,
-        label: String = "com.test:${kind.key}"
+        label: String = "com.test:${kind.key}",
+        locked: Boolean = false
     ) = BackupSnapshot(
         id = "${kind.key}@$stamp",
         label = label,
         tags = "测试|1.0.0|0|$stamp",
-        time = stamp
+        time = stamp,
+        locked = locked
     )
 
     /** 一次逻辑备份 = 一行；stamp 越大越新。 */
@@ -254,5 +256,31 @@ class RetentionTest {
         )
         // 只删被更新的同种内容替代的三行，剩下的 apk/user/data 各一份都在
         assertEquals(listOf(1L, 2L, 3L), result)
+    }
+
+    // ==================== 锁定 ====================
+
+    @Test
+    fun `锁定的行不参与清理，上限因此被突破`() {
+        val result = deleted(
+            2, 4,
+            listOf(snap(SnapshotKind.APK, 1, locked = true)),
+            backup(2, SnapshotKind.APK),
+            backup(3, SnapshotKind.APK),
+            backup(4, SnapshotKind.APK)
+        )
+        // 最旧的 1 被锁住跳过，只能往后删 2 和 3；最终留下 1(锁定) + 4 = 3 行 > 上限 2
+        assertEquals(listOf(2L, 3L), result)
+    }
+
+    @Test
+    fun `全都锁定时一个都不删`() {
+        val result = deleted(
+            1, 3,
+            listOf(snap(SnapshotKind.APK, 1, locked = true)),
+            listOf(snap(SnapshotKind.APK, 2, locked = true)),
+            listOf(snap(SnapshotKind.APK, 3, locked = true))
+        )
+        assertTrue(result.isEmpty())
     }
 }

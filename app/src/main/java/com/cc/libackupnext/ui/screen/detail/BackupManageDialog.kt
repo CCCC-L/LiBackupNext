@@ -2,18 +2,28 @@ package com.cc.libackupnext.ui.screen.detail
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
@@ -26,6 +36,7 @@ import com.cc.libackupnext.data.BackupEntry
 import com.cc.libackupnext.data.BackupGroup
 import com.cc.libackupnext.data.BackupTarget
 import com.cc.libackupnext.ui.component.AppSurfaceDialog
+import com.cc.libackupnext.ui.component.LockedTint
 import com.cc.libackupnext.ui.theme.heighLightColor
 import com.cc.libackupnext.ui.util.formatSize
 
@@ -37,6 +48,8 @@ import com.cc.libackupnext.ui.util.formatSize
  *
  * @param target 目标类型：决定列哪几个勾选单位（apk/user/data、dir、wifi……）
  * @param canOverwrite 应用没装时没有可覆盖的内容，按钮不显示
+ * @param locked 这条备份已锁定：删除 / 覆盖都不可用，按钮变成「解锁」
+ * @param lockBusy 锁定请求进行中：按钮禁用，防连点
  */
 @Composable
 fun BackupManageDialog(
@@ -45,9 +58,12 @@ fun BackupManageDialog(
     /** 这条备份的版本和当前装的版本不一致：标题里的版本号标蓝提示。 */
     isVersionChanged: Boolean,
     canOverwrite: Boolean,
+    locked: Boolean,
+    lockBusy: Boolean,
     checkedKinds: Set<BackupGroup>,
     onCheckedChange: (BackupGroup, Boolean) -> Unit,
     onDismiss: () -> Unit,
+    onToggleLock: () -> Unit,
     onOverwrite: () -> Unit,
     onDelete: () -> Unit,
     onRestore: () -> Unit,
@@ -55,25 +71,38 @@ fun BackupManageDialog(
     AppSurfaceDialog(
         onDismissRequest = onDismiss,
         titleContent = {
-            // 样式由 AppSurfaceDialog 提供（与 AlertDialog 的标题一致），这里只拼内容
-            Text(
-                text = buildAnnotatedString {
-                    append(entry.title)
-                    // 系统数据（Wi-Fi / 联系人 / 通话记录 / 短信）没有版本号，别挂一个「null」
-                    entry.version?.takeIf { it.isNotBlank() }?.let { version ->
-                        append(" ")
-                        withStyle(SpanStyle(
-                            // 标题是 20sp Bold，版本号跟着放大一档、但压回常规字重，
-                            // 否则和标题一样粗，层级就没了
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Normal,
-                            color = if (isVersionChanged) MaterialTheme.colorScheme.heighLightColor else Color.Unspecified
-                        )) {
-                            append(version)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // 样式由 AppSurfaceDialog 提供（与 AlertDialog 的标题一致），这里只拼内容
+                Text(
+                    modifier = Modifier.weight(1f),
+                    text = buildAnnotatedString {
+                        append(entry.title)
+                        // 系统数据没有版本号，别挂一个「null」
+                        entry.version?.takeIf { it.isNotBlank() }?.let { version ->
+                            append(" ")
+                            withStyle(
+                                SpanStyle(
+                                    // 标题是 20sp Bold，版本号放大一档但压回常规字重，否则层级就没了
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Normal,
+                                    color = if (isVersionChanged) {
+                                        MaterialTheme.colorScheme.heighLightColor
+                                    } else {
+                                        Color.Unspecified
+                                    }
+                                )
+                            ) {
+                                append(version)
+                            }
                         }
                     }
-                }
-            )
+                )
+                Spacer(Modifier.width(8.dp))
+                LockButton(locked = locked, busy = lockBusy, onClick = onToggleLock)
+            }
         }
     ) {
         target.kinds.forEach { group ->
@@ -96,18 +125,51 @@ fun BackupManageDialog(
             horizontalArrangement = Arrangement.End
         ) {
             if (canOverwrite) {
-                TextButton(onClick = onOverwrite) {
+                // 覆盖 = 写新的 + 删旧的，锁定的行不能删也就不能覆盖
+                TextButton(onClick = onOverwrite, enabled = !locked) {
                     Text("覆盖备份")
                 }
             }
             Spacer(Modifier.weight(1f))
-            TextButton(onClick = onDelete) {
-                Text("删除", color = MaterialTheme.colorScheme.error)
+            TextButton(onClick = onDelete, enabled = !locked) {
+                // 禁用时让 Text 跟着按钮的禁用色，别继续标红
+                Text(
+                    "删除",
+                    color = if (locked) {
+                        LocalContentColor.current
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    }
+                )
             }
+            // 和破坏性操作留出间距，别贴在一起
+            Spacer(Modifier.width(8.dp))
             TextButton(onClick = onRestore) {
                 Text("恢复")
             }
         }
+    }
+}
+
+/**
+ * 标题右侧的锁定开关：未锁定是灰色开锁轮廓，锁定后变橙色实心锁。
+ * 用 Box 而不是 IconButton —— 后者有 48dp 最小触摸区，会把标题行顶高。
+ */
+@Composable
+private fun LockButton(locked: Boolean, busy: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(30.dp)
+            .clip(CircleShape)
+            .clickable(enabled = !busy, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = if (locked) Icons.Filled.Lock else Icons.Outlined.LockOpen,
+            contentDescription = if (locked) "解锁" else "锁定",
+            tint = if (locked) LockedTint else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(16.dp)
+        )
     }
 }
 
