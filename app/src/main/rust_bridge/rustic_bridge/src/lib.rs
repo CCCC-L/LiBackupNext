@@ -17,7 +17,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,8 +27,9 @@ use jni::objects::{JByteBuffer, JObject, JString};
 use jni::sys::jint;
 use jni::EnvUnowned;
 use rustic_backend::choose::BackendOptions;
+use rustic_backend::local::LocalBackend;
 use rustic_core::{
-    BackupOptions, ConfigOptions, Credentials, KeyOptions, LsOptions, PathList, Progress,
+    BackupOptions, ConfigOptions, Credentials, ErrorKind, KeyOptions, LsOptions, PathList, Progress,
     ProgressBars, ProgressType, Repository, RepositoryBackends, RepositoryOptions, RusticProgress,
     SnapshotOptions, StringList,
 };
@@ -740,8 +742,9 @@ fn repo_layout(path: &str, options: &BTreeMap<String, String>) -> Result<RepoLay
     })
 }
 
-/// 本地仓库的根目录；远程（rest: / opendal: / remote: / rclone: / 带 scheme）返回 None。
-fn local_root(location: &str) -> Option<PathBuf> {
+/// 本地仓库的路径（顺手去掉 `local:` 前缀）；远程（rest: / opendal: / remote: /
+/// rclone: / 带 scheme）返回 None。
+fn local_path(location: &str) -> Option<&str> {
     if location.contains("://")
         || location.starts_with("rest:")
         || location.starts_with("opendal:")
@@ -751,7 +754,12 @@ fn local_root(location: &str) -> Option<PathBuf> {
         return None;
     }
     // rustic 支持 local:/path 写法，其余是裸路径
-    Some(PathBuf::from(location.strip_prefix("local:").unwrap_or(location)))
+    Some(location.strip_prefix("local:").unwrap_or(location))
+}
+
+/// 本地仓库的根目录；远程返回 None。
+fn local_root(location: &str) -> Option<PathBuf> {
+    local_path(location).map(PathBuf::from)
 }
 
 // ==================== 查询快照 ====================
@@ -1087,8 +1095,168 @@ impl WriteBackend for ErrorReportingBackend {
     }
 }
 
+/// 本地仓库的写后端：读写全部委托给 rustic 的 `LocalBackend`，只有「写一个文件」这一步
+/// 自己做 —— 因为上游那一步会先调 `file.set_len(len)` 预占长度。
+///
+/// 上游的 `set_len` 纯粹是优化（后面 `copy` 反正会把内容写满），但在 Android 上它会让
+/// 整个仓库写不进去：外部卷的 FUSE 视图（`/storage/<卷 id>`，SD 卡 / U 盘 / 移动硬盘）
+/// 对这次 ftruncate 回 EPERM ——
+///
+/// ```text
+/// Failed to set the length of the file `/storage/XXXX/repo/keys/<id>-tmp-`.
+/// Operation not permitted (os error 1)
+/// ```
+///
+/// 表现是「目录都建得出来、文件也 open 得出来，只有改长度被拒」：建库写第一个 key 就挂，
+/// 备份则是每个文件都挂。所以这里只去掉那一次多余的调用 —— 目录创建、临时文件 + rename、
+/// 列表、读取全部保持上游行为（`post-create-command` 这类我们没用到的选项也不在这里实现）。
+struct LocalWriteBackend {
+    /// 仓库根目录。和 `inner` 是同一个路径，单独留一份是为了自己拼文件落点。
+    root: PathBuf,
+    inner: LocalBackend,
+}
+
+impl LocalWriteBackend {
+    fn new(root: &str, options: BTreeMap<String, String>) -> Result<Self, Failure> {
+        let inner = LocalBackend::new(root, options).map_err(|e| describe_error(&e))?;
+        Ok(Self {
+            root: PathBuf::from(root),
+            inner,
+        })
+    }
+
+    /// 文件落点，规则和上游 `LocalBackend::path()` 一致：config 在根上，pack 按 id 前两位
+    /// 分桶，其余按类型分目录。临时文件写在同一目录里，rename 才是同盘操作。
+    fn file_path(&self, tpe: FileType, id: &Id) -> PathBuf {
+        let hex = id.to_hex();
+        match tpe {
+            FileType::Config => self.root.join("config"),
+            FileType::Pack => self.root.join("data").join(&hex[..2]).join(&hex),
+            _ => self.root.join(tpe.dirname()).join(&hex),
+        }
+    }
+}
+
+impl ReadBackend for LocalWriteBackend {
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+
+    fn list_with_size(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<(Id, u32)>> {
+        self.inner.list_with_size(tpe)
+    }
+
+    fn read_full(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<Bytes> {
+        self.inner.read_full(tpe, id)
+    }
+
+    fn read_partial(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+    ) -> rustic_core::RusticResult<Bytes> {
+        self.inner
+            .read_partial(tpe, id, cacheable, offset, length)
+    }
+
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        self.inner.warmup_path(tpe, id)
+    }
+
+    fn list(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<Id>> {
+        self.inner.list(tpe)
+    }
+
+    fn needs_warm_up(&self) -> bool {
+        self.inner.needs_warm_up()
+    }
+
+    fn warm_up(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<()> {
+        self.inner.warm_up(tpe, id)
+    }
+}
+
+impl WriteBackend for LocalWriteBackend {
+    fn create(&self) -> rustic_core::RusticResult<()> {
+        self.inner.create()
+    }
+
+    /// 和上游唯一的差别：不调 `set_len`，只把内容写进去。
+    fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        _cacheable: bool,
+        content: BytesList,
+    ) -> rustic_core::RusticResult<()> {
+        let filename = self.file_path(tpe, id);
+        let parent = filename
+            .parent()
+            .ok_or_else(|| io_error("Failed to determine the parent directory", &filename))?;
+
+        fs::create_dir_all(parent)
+            .map_err(|err| io_error_with(err, "Failed to create directories", parent))?;
+
+        // 临时文件 + rename，和上游一致：写到一半失败 / 进程被杀都不会留下半个正式文件
+        let name = filename
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = parent.join(format!("{name}-tmp-"));
+
+        let written = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)?;
+            std::io::copy(&mut content.reader(), &mut file)?;
+            file.sync_all()
+        })();
+        if let Err(err) = written {
+            // 清理半成品，和上游一致
+            let _ = fs::remove_file(&tmp);
+            return Err(io_error_with(err, "Failed to write the file", &tmp));
+        }
+
+        fs::rename(&tmp, &filename).map_err(|err| {
+            let _ = fs::remove_file(&tmp);
+            io_error_with(err, "Failed to move the temporary file", &filename)
+        })
+    }
+
+    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> rustic_core::RusticResult<()> {
+        self.inner.remove(tpe, id, cacheable)
+    }
+}
+
+/// 本机文件读写的错误：文案说清楚是哪个文件，原因原样带上（EPERM / ENOSPC 都在里面）。
+fn io_error(message: &str, path: &Path) -> Box<rustic_core::RusticError> {
+    rustic_core::RusticError::new(
+        ErrorKind::InputOutput,
+        format!("{message} `{{path}}`. Please check the file and try again."),
+    )
+    .attach_context("path", path.display().to_string())
+}
+
+fn io_error_with(
+    err: std::io::Error,
+    message: &str,
+    path: &Path,
+) -> Box<rustic_core::RusticError> {
+    rustic_core::RusticError::with_source(
+        ErrorKind::InputOutput,
+        format!("{message} `{{path}}`. Please check the file and try again."),
+        err,
+    )
+    .attach_context("path", path.display().to_string())
+}
+
 /// 交给 rustic_backend 现成的 RestBackend。自定义 option 不会透传给后端。
-/// 其余前缀（本地路径 / rest: / opendal:）照旧由 rustic_backend 分派。
+/// 本地路径走 [LocalWriteBackend]，其余前缀（rest: / opendal:）照旧由 rustic_backend 分派。
 ///
 /// `remote:` 是本项目的逻辑前缀（不含端口和凭据）：先让 librclone 起一个只监听
 /// 127.0.0.1 的 restic 服务，再换成 `rest:<url>`。
@@ -1106,6 +1274,14 @@ fn repository_backends(
             .remove("rest_url")
             .ok_or_else(|| Failure::app("缺少远程服务地址"))?;
         effective = format!("rest:{url}");
+    }
+
+    // 本地仓库换成自己的写后端：读写仍然全交给 rustic 的 LocalBackend，只把写文件前
+    // 那次多余的 `set_len` 去掉（原因见 LocalWriteBackend）。远程仓库照旧走
+    // BackendOptions，不经过这一层。
+    if let Some(path) = local_path(&effective) {
+        let backend = LocalWriteBackend::new(path, backend_options)?;
+        return Ok(RepositoryBackends::new(Arc::new(backend), None));
     }
 
     let backends = BackendOptions::default()
