@@ -18,7 +18,11 @@ object LocalVolumes {
     val localBrowseRoot: String
         get() = Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
 
-    /** 卷分类与展示顺序；「根目录」不在这里，allowRoot 时单独插到内部存储之后。 */
+    /**
+     * 卷分类：既是第一屏上显示的名字，也决定先后。
+     *
+     * 「SD卡」只能靠**块设备**认（见 [isSdCard]），认不出来的可移除卷一律「外置存储」。
+     */
     private enum class VolumeKind(val label: String, val order: Int) {
         INTERNAL("内部存储", 0),
         SD_CARD("SD卡", 2),
@@ -29,10 +33,13 @@ object LocalVolumes {
     private const val SHARE_PREFIX = "/mnt/"
     private const val MOUNTS_FILE = "/proc/mounts"
 
+    /** 块设备主设备号：MMC（SD 卡）。SCSI 是 8（U 盘 / 移动硬盘），这里只认 MMC。 */
+    private const val MMC_MAJOR = 179
+
     /**
-     * 第一屏入口：主卷是「内部存储」，已挂载的可移除卷按系统描述分成
-     * 「SD卡」/「外置存储」，/mnt 下的共享挂载按挂载表补到最后，allowRoot 时在
-     * 内部存储之后补「根目录」("/")。未挂载或拿不到目录的卷跳过。
+     * 第一屏入口：主卷是「内部存储」，SD 卡叫「SD卡」、其余已挂载的卷叫「外置存储」，
+     * /mnt 下的共享挂载按挂载表补到最后，allowRoot 时在内部存储之后补「根目录」("/")。
+     * 未挂载或拿不到目录的卷跳过。
      *
      * @param internalRoot 覆盖「内部存储」的落点。看别的用户的空间时传
      *   `/data/media/<userId>`：那个用户的 FUSE 视图（`/storage/emulated/<id>`）
@@ -55,27 +62,24 @@ object LocalVolumes {
             ) return@mapNotNull null
             val description = runCatching { vol.getDescription(context) }
                 .getOrDefault("").orEmpty()
-            val removable = runCatching { vol.isRemovable() }.getOrDefault(false)
             val primary = runCatching { vol.isPrimary() }.getOrDefault(false)
             // 工作资料等其它用户的模拟卷不属于当前用户，别当成外置存储列出来
             if (!primary && runCatching { vol.isEmulated() }.getOrDefault(false)) {
                 return@mapNotNull null
             }
-            // 主卷之外的 /mnt 挂载是厂商 / 模拟器共享目录，直接用系统描述当卷名
-            val share = !primary && path.startsWith(SHARE_PREFIX)
             val kind = when {
-                share -> VolumeKind.EXTERNAL
                 primary -> VolumeKind.INTERNAL
-                // 采用内置存储的第二个卷（如内部化后残留的逻辑卷）算外置
-                !removable -> VolumeKind.EXTERNAL
-                // 系统描述里带 USB / OTG / U 盘的都是移动硬盘、U 盘一类
-                description.lowercase().let {
-                    it.contains("usb") || it.contains("otg") ||
-                            it.contains("u盘") || it.contains("u 盘")
-                } -> VolumeKind.EXTERNAL
-                else -> VolumeKind.SD_CARD
+                // 只有确认是 MMC 设备才叫「SD卡」，其余都是「外置存储」
+                isSdCard(path.substringAfterLast('/')) -> VolumeKind.SD_CARD
+                else -> VolumeKind.EXTERNAL
             }
-            val label = if (share && description.isNotBlank()) description else kind.label
+            // 只有主卷之外的 /mnt 挂载（厂商 / 模拟器共享目录）用系统描述当卷名，
+            // 那里它是厂商给的挂载名，是唯一有意义的名字；其余卷用分类名
+            val label = if (!primary && path.startsWith(SHARE_PREFIX) && description.isNotBlank()) {
+                description
+            } else {
+                kind.label
+            }
             LocalVolume(
                 path = path,
                 label = label,
@@ -83,6 +87,27 @@ object LocalVolumes {
             ) to kind
         }
     }.getOrDefault(emptyList())
+
+    /**
+     * 确认可移除卷是不是SD卡
+     * 按 `/proc/mounts` 找到这个卷对应的那一行，看源设备
+     * `/dev/block/vold/public:<主设备号>,<次设备号>`：主设备号 179 是 MMC（SD 卡），
+     * 8 是 SCSI（U 盘 / 移动硬盘）。
+     *
+     * 拿不到挂载表或格式不认识时返回 false，也就是算外置存储
+     */
+    private fun isSdCard(volumeId: String): Boolean = runCatching {
+        File(MOUNTS_FILE).readLines().any { line ->
+            val parts = line.split(' ')
+            val source = parts.getOrNull(0).orEmpty()
+            // 卷 id 的大小写由 blkid 给，两个挂载点理论上一致，这里不依赖这一点
+            val mount = parts.getOrNull(1).orEmpty().replace("\\040", " ").trimEnd('/')
+            mount.substringAfterLast('/').equals(volumeId, ignoreCase = true) &&
+                    source.substringAfter("public:", "")
+                        .substringBefore(',')
+                        .toIntOrNull() == MMC_MAJOR
+        }
+    }.getOrDefault(false)
 
     /**
      * 共享挂载从 /proc/mounts 动态发现：路径和数量都由系统给出，不维护清单。
@@ -125,34 +150,31 @@ object LocalVolumes {
         includeShares: Boolean,
         internalRoot: String? = null
     ): List<LocalVolume> {
-        val volumes = systemVolumes()
+        val system = systemVolumes()
             .distinctBy { it.first.path }
             .sortedWith(
                 compareBy<Pair<LocalVolume, VolumeKind>> { it.second.order }
                     .thenBy { it.first.path }
             )
-            .map { it.first }
-            .toMutableList()
-        // 系统没报主卷时补一个，保证第一屏永远能进内部存储
-        if (volumes.none { it.label == VolumeKind.INTERNAL.label }) {
+        val volumes = system.map { it.first }.toMutableList()
+        // 内部存储固定在第一行：order 0 排最前，系统没报主卷就在最前补一个，
+        // 保证第一屏永远能进内部存储
+        if (system.none { it.second == VolumeKind.INTERNAL }) {
             volumes.add(0, LocalVolume(localBrowseRoot, VolumeKind.INTERNAL.label))
         }
         if (allowRoot) {
-            val internalIndex = volumes.indexOfFirst { it.label == VolumeKind.INTERNAL.label }
-            volumes.add(internalIndex + 1, LocalVolume("/", "根目录"))
+            volumes.add(1, LocalVolume("/", "根目录"))
         }
         if (includeShares) {
             discoverShares(volumes.map { it.path })
                 .sortedBy { it.path }
                 .forEach { volumes.add(it) }
         }
-        // 换落点放在最后：前面所有判断（去重、共享挂载排重）都按真实挂载点算
+        // 换落点放在最后：前面所有判断（去重、共享挂载排重）都按真实挂载点算。
         return if (internalRoot == null) {
             volumes
         } else {
-            volumes.map { vol ->
-                if (vol.label == VolumeKind.INTERNAL.label) vol.copy(path = internalRoot) else vol
-            }
+            listOf(volumes[0].copy(path = internalRoot)) + volumes.drop(1)
         }
     }
 
