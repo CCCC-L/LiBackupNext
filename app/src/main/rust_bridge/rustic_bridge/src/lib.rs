@@ -1213,7 +1213,14 @@ impl WriteBackend for LocalWriteBackend {
                 .truncate(true)
                 .write(true)
                 .open(&tmp)?;
-            std::io::copy(&mut content.reader(), &mut file)?;
+            // 按 blob 整段写，零拷贝、格式不变。
+            // 不要退回 `std::io::copy`：`BytesListReader` 不是 `BufReader`，它会退化
+            // 成 8KB 栈缓冲（32MiB 的 pack = 4096 次写）。FUSE 视图（移动硬盘、
+            // `/storage/emulated`）的吞吐只由单次请求大小决定，实测 8k 55MB/s、
+            // 1M 323MB/s —— 改回去代码照样跑、测试照样过，只是慢 6 倍。
+            for chunk in content.slice() {
+                file.write_all(chunk)?;
+            }
             file.sync_all()
         })();
         if let Err(err) = written {
