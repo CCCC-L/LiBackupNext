@@ -18,6 +18,7 @@ import com.cc.libackupnext.service.IRusticService
 import com.cc.libackupnext.service.json.parseJson
 import com.cc.libackupnext.service.json.toJsonText
 import com.cc.libackupnext.service.root.sysdata.SystemDataExporter
+import com.cc.libackupnext.service.root.sysdata.SystemDataHandlers
 import com.cc.libackupnext.service.root.sysdata.SystemDataRestorer
 import com.cc.libackupnext.util.AppLog
 import java.io.File
@@ -461,10 +462,9 @@ object RusticServer {
                     emit(kind, "done")
                 }
 
-                // 系统数据（Wi-Fi / 联系人 / 通话记录）：Wi-Fi 走 WifiManager，
-                // 另外两类走 provider 的外部通道，都不碰数据库文件
+                // 遍历注册表（整机数据 + 应用侧的 SSAID）：加新类型只改注册表
                 val failures = mutableListOf<String>()
-                for (kind in SystemDataExporter.SYSTEM_KINDS) {
+                for (kind in SystemDataHandlers.kinds) {
                     val id = byKind[kind] ?: continue
                     emit(kind, "running")
 
@@ -472,7 +472,7 @@ object RusticServer {
                         // 解到临时目录（彩信的附件也在里面），用完删掉
                         val dir = restoreSupport.loadSystemDirFromRepo(id, kind)
                         try {
-                            SystemDataRestorer.restoreFrom(context, kind, dir)
+                            SystemDataRestorer.restoreFrom(context, kind, dir, userId, appUid)
                         } finally {
                             dir.deleteRecursively()
                         }
@@ -513,9 +513,14 @@ object RusticServer {
             AppLog.i(TAG, "root backup 开始：构建 rustic 请求", op = op)
 
             return try {
-                val built = rusticRequest.build(request.parseJson<BackupOptions>())
-                    ?: return "没有需要备份的内容"
-                val prepared = backupSupport.prepareSystemItems(built)
+                val options = request.parseJson<BackupOptions>()
+                val built = rusticRequest.build(options) ?: return "没有需要备份的内容"
+                val prepared = backupSupport.prepareSystemItems(
+                    built,
+                    options.userId,
+                    // 备份流程本来不查 uid；SSAID 表按 uid 索引，这里算一次是必要的
+                    packageUid(context, options.packageName, options.userId)
+                )
                 val rustRequest = prepared.toJsonText()
 
                 val shared = SharedMemory.create(RUSTIC_SHARED_MEMORY_NAME, RUSTIC_BUFFER_SIZE)

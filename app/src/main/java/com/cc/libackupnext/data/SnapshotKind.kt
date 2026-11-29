@@ -13,8 +13,10 @@ enum class SnapshotKind(val key: String) {
     USER_DE("user_de"),
     DATA("data"),
     PERMISSIONS("permissions"),
-    DIR("dir"),
+    SSAID("ssaid"),
     ICON("icon"),
+
+    DIR("dir"),
 
     /** 已保存的 Wi-Fi（含密码，来自 WifiManager 的私有配置列表）。 */
     WIFI("wifi"),
@@ -44,10 +46,10 @@ enum class SnapshotKind(val key: String) {
         fun of(key: String): SnapshotKind? = entries.firstOrNull { it.key == key }
 
         /**
-         * 系统数据的类型集合：这几个不是文件快照，备份前要由 root 侧导出成 JSON。
+         * 整机一份的系统数据：不是文件快照，备份前要由 root 侧导出成 JSON，
          *
          * 定义放在这里（而不是从 Handler 注册表反推），是为了让**纯逻辑**也能判断
-         * 「这个快照是不是系统数据」，不必初始化一整套 Handler（那会拖进 Android 依赖，
+         * 「这个快照是不是整机系统数据」，不必初始化一整套 Handler（那会拖进 Android 依赖，
          * 让恢复前置判断没法单测）。Handler 注册表与这个列表的一致性由测试保证。
          */
         val SYSTEM_KINDS: List<SnapshotKind> = listOf(WIFI, CONTACTS, CALLS, SMS, MMS)
@@ -60,7 +62,7 @@ enum class SnapshotKind(val key: String) {
  * 系统数据（Wi-Fi / 联系人 / 通话记录）各自只有一个快照，没有可选项。
  *
  * @param title 勾选框 / 列头的短名
- * @param optionLabel 备份选项弹窗里那一行的说明（apk 要说明含 obb 和权限）
+ * @param optionLabel 备份选项弹窗里那一行的说明（apk 要说明含 obb 和权限，user 要说明含 SSAID）
  * @param kinds 勾上这个单位会产出的快照类型
  */
 enum class BackupGroup(
@@ -69,7 +71,7 @@ enum class BackupGroup(
     val kinds: List<SnapshotKind>
 ) {
     APK("apk", "apk(含 obb、权限)", listOf(SnapshotKind.APK, SnapshotKind.OBB, SnapshotKind.PERMISSIONS)),
-    USER("user", "user", listOf(SnapshotKind.USER, SnapshotKind.USER_DE)),
+    USER("user", "user(含 SSAID)", listOf(SnapshotKind.USER, SnapshotKind.USER_DE, SnapshotKind.SSAID)),
     DATA("data", "data", listOf(SnapshotKind.DATA)),
     DIR("dir", "dir", listOf(SnapshotKind.DIR)),
 

@@ -49,6 +49,7 @@ private object Keys {
     const val BACKUP_SELF = "backup_self"
     const val KEEP_SCREEN_ON = "keep_screen_on"
     const val RESCAN_MEDIA_AFTER_RESTORE = "rescan_media_after_restore"
+    const val RESTORE_SSAID = "restore_ssaid"
     const val RETENTION_LIMIT = "retention_limit"
     const val FETCH_ICON_FROM_REPO = "fetch_icon_from_repo"
     const val PAUSED_APPS = "paused_apps"
@@ -204,6 +205,11 @@ internal class SharedBackupPrefs(context: Context) : BackupPrefs {
     override var rescanMediaAfterRestore: Boolean
         get() = prefs.getBoolean(Keys.RESCAN_MEDIA_AFTER_RESTORE, false)
         set(value) = prefs.edit { putBoolean(Keys.RESCAN_MEDIA_AFTER_RESTORE, value) }
+
+    // 默认关闭：要改系统文件、还要重启，用户明确需要时才打开
+    override var restoreSsaid: Boolean
+        get() = prefs.getBoolean(Keys.RESTORE_SSAID, false)
+        set(value) = prefs.edit { putBoolean(Keys.RESTORE_SSAID, value) }
 
     override var retentionLimit: Int
         get() = prefs.getInt(Keys.RETENTION_LIMIT, DEFAULT_RETENTION_LIMIT)

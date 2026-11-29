@@ -340,15 +340,18 @@ internal fun externalStorageOwner(context: Context, path: String): Pair<Int, Int
  *   应用数据（/data/user/0/<pkg>）要保持 false，它的类别是按 uid 算的，必须有。
  * @param dirMode 递归设置所有**目录**的权限，例如外部存储用户目录要 `2770`。
  *   文件不动 —— 删文件只要求父目录可写，文件本身保持 rustic 恢复出来的权限。
+ * @param fileMode 递归设置所有**文件**的权限。
+ * @return 归属是否改成功。
  */
 internal fun fixupTree(
     file: File,
     uid: Int,
     gid: Int,
     parentContext: Boolean,
-    dirMode: String?
-) {
-    if (!file.exists()) return
+    dirMode: String?,
+    fileMode: String? = null
+): Boolean {
+    if (!file.exists()) return false
 
     val path = file.absolutePath
     val ctxSource = if (parentContext) {
@@ -370,6 +373,9 @@ internal fun fixupTree(
         if (dirMode != null) {
             append("; find \"$path\" -type d -exec chmod $dirMode {} +")
         }
+        if (fileMode != null) {
+            append("; find \"$path\" -type f -exec chmod $fileMode {} +")
+        }
     }
 
     val result = runCatching { Shell.cmd(script).exec() }.getOrNull()
@@ -378,5 +384,7 @@ internal fun fixupTree(
         val detail = result?.err?.joinToString(" ").orEmpty()
             .ifBlank { "退出码 ${result?.code ?: -1}" }
         AppLog.e("恢复", "修改文件归属失败：$path（$detail）", IllegalStateException(detail))
+        return false
     }
+    return true
 }

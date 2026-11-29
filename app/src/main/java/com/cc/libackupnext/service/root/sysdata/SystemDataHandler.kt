@@ -19,17 +19,29 @@ internal data class RestoreResult(val added: Int, val skipped: Int, val failed: 
     val total: Int get() = added + skipped + failed
 }
 
+/** 快照目录里那个 JSON 文件；文件名规则只在这里出现一次。 */
+internal fun snapshotJson(dir: File, kind: SnapshotKind): File = File(dir, "${kind.key}.json")
+
+/** 把导出的 JSON 写进快照目录；内容为 null 表示这一步要跳过。 */
+internal fun writeSnapshot(dir: File, kind: SnapshotKind, text: String?): Boolean {
+    if (text == null) return false
+    snapshotJson(dir, kind).writeText(text)
+    return true
+}
+
 /**
- * 一种「系统数据」的完整读写能力。
+ * 一种需要 root 侧导出 / 写回的数据。
  *
- * 每种数据（Wi-Fi / 联系人 / 通话记录 / 短信 / 彩信）各有一个实现，彼此不知道对方存在：
- * 加一种新类型只要新增一个实现 + 在 [SystemDataHandlers] 注册一行，
- * 门面、调用方、UI 都不用改。
+ * 大部分是整机一份（Wi-Fi / 联系人 / 通话 / 短彩信）；SSAID 按应用取一条，
+ * 走带 `userId + uid` 的重载，默认实现转给整机版本。加新类型只需实现 + 注册一行。
  */
 internal interface SystemDataHandler {
 
     /** 对应的快照类型；默认实现用它给内容文件命名（`<kind>.json`）。 */
     val kind: SnapshotKind
+
+    /** 导出失败时写给用户看的原因；失败原因比「导出失败」更具体的类型才覆写。 */
+    val exportFailedReason: String get() = "导出失败"
 
     /** 列表页副标题用的条数；读不到返回 null。 */
     fun count(context: Context): Int?
@@ -37,34 +49,42 @@ internal interface SystemDataHandler {
     /** 导出成 JSON 文本；失败返回 null（调用方据此把这一步标成「跳过」）。 */
     fun export(context: Context): String?
 
-    /**
-     * 把内容写进 [dir]，整个目录就是快照的内容。
-     *
-     * 默认实现只写一个 `<kind>.json`。彩信会覆写它 —— 附件当独立文件复制进去，
-     * 用流复制而不是读进内存，多大都不怕。
-     */
-    fun exportTo(context: Context, dir: File): Boolean {
-        val text = export(context) ?: return false
-        File(dir, "${kind.key}.json").writeText(text)
-        return true
-    }
+    /** 按应用导出（SSAID 这类）；默认走整机版本。 */
+    fun export(context: Context, userId: Int, uid: Int?): String? = export(context)
+
+    /** 把内容写进 [dir]；默认只写一个 `<kind>.json`，彩信覆写它（附件流复制，不进内存）。 */
+    fun exportTo(context: Context, dir: File): Boolean =
+        writeSnapshot(dir, kind, export(context))
+
+    /** 按应用导出：内容由带参版本产出，文件仍然由同一套规则写。 */
+    fun exportTo(context: Context, dir: File, userId: Int, uid: Int?): Boolean =
+        writeSnapshot(dir, kind, export(context, userId, uid))
 
     /** 把 [export] 产出的 JSON 写回系统。 */
     fun restore(context: Context, text: String): RestoreResult
 
-    /**
-     * 从快照目录恢复。
-     *
-     * 默认实现读 `<kind>.json` 再交给 [restore]；需要读附件的类型（彩信）覆写它。
-     */
+    /** 按应用恢复（SSAID 这类）；默认走整机版本。 */
+    fun restore(context: Context, text: String, userId: Int, uid: Int?): RestoreResult =
+        restore(context, text)
+
+    /** 从快照目录恢复：默认读 `<kind>.json` 交给 [restore]，彩信覆写它。 */
     fun restoreFrom(context: Context, dir: File): RestoreResult =
-        restore(context, File(dir, "${kind.key}.json").readText())
+        restore(context, snapshotJson(dir, kind).readText())
+
+    /** 带应用的恢复：默认转无参版本（彩信的附件恢复在那边，不能绕过）。 */
+    fun restoreFrom(
+        context: Context,
+        dir: File,
+        userId: Int,
+        uid: Int?
+    ): RestoreResult = restoreFrom(context, dir)
 }
 
 /**
- * 所有系统数据的注册表。
+ * 所有需要 root 侧导出 / 写回的数据的注册表。
  *
- * 顺序就是界面上的顺序，也是恢复时的执行顺序（短信先于彩信，会话要先建出来）。
+ * 顺序就是界面上的顺序，也是恢复时的执行顺序（短信先于彩信，会话要先建出来；
+ * SSAID 排在最后，在 user 之后写）。
  */
 internal object SystemDataHandlers {
 
@@ -73,7 +93,9 @@ internal object SystemDataHandlers {
         ContactsHandler,
         CallsHandler,
         SmsHandler,
-        MmsHandler
+        MmsHandler,
+        // 不是整机系统数据，是应用的伴随项；放最后，恢复时也在 user 之后写
+        SsaidHandler
     )
 
     private val byKind: Map<SnapshotKind, SystemDataHandler> = all.associateBy { it.kind }

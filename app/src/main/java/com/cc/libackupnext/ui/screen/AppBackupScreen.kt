@@ -231,6 +231,8 @@ fun AppBackupScreen(
     var backupGroups by remember(target) { mutableStateOf(target.kinds.toSet()) }
     var showBackupProgress by remember { mutableStateOf(false) }
     var backupRunning by remember { mutableStateOf(false) }
+    // 恢复写了 SSAID：完成后要提示重启
+    var showRebootHint by remember { mutableStateOf(false) }
 
     // 页面被销毁时别把前台服务和通知留在通知栏
     DisposableEffect(Unit) {
@@ -591,7 +593,7 @@ fun AppBackupScreen(
         }
 
         managingTime = null
-        backupSteps.value = planner.restoreSteps(entry, groups)
+        backupSteps.value = planner.restoreSteps(restoreCase.plannedSnapshots(entry, groups))
         val steps = backupSteps.value
 
         progressTitle = "正在恢复"
@@ -606,6 +608,8 @@ fun AppBackupScreen(
         session.start()
 
         scope.launch {
+            // 恢复写了 SSAID 就要重启：结果从 usecase 带回来
+            var needsReboot = false
             val outcome = runner.run(
                 steps = steps,
                 onSteps = { backupSteps.value = it }
@@ -623,7 +627,7 @@ fun AppBackupScreen(
                             steps.size
                         )
                     }
-                )
+                ).also { needsReboot = it.getOrDefault(false) }
             }
 
             backupRunning = false
@@ -642,6 +646,8 @@ fun AppBackupScreen(
                     AppIconStore.invalidate(displayApp.packageName, displayApp.userId)
                     // 恢复可能装上/改动了应用，列表要重新读一次
                     viewModel.loadList(scrollToTop = false)
+                    // 写了设备标识：必须重启才生效，而且重启前不能先打开应用
+                    if (needsReboot) showRebootHint = true
                 }
 
                 is OperationOutcome.Failed -> {
@@ -876,6 +882,7 @@ fun AppBackupScreen(
         ) { Text("「${displayApp.packageName}」将不再作为备份目标。") }
     }
 
+    // 恢复写了设备标识：不另开弹窗，就在进度弹窗最下面加一行，
     if (showTagEditor) {
         val usage = remember(tagMap) { viewModel.tagUsage() }
         EditTagsDialog(
@@ -977,8 +984,14 @@ fun AppBackupScreen(
             onDismiss = {
                 showBackupProgress = false
                 connectionInterrupted = false
+                showRebootHint = false
             },
-            connectionInterrupted = connectionInterrupted
+            connectionInterrupted = connectionInterrupted,
+            footerHint = if (showRebootHint) {
+                "设备标识已写入，重启手机后生效；重启前请不要打开刚恢复的应用。"
+            } else {
+                null
+            }
         )
     }
 }

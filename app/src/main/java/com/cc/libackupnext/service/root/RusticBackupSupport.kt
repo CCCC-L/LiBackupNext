@@ -17,22 +17,26 @@ import java.io.File
 internal class RusticBackupSupport(private val context: Context) {
 
     /**
-     * 系统数据（Wi-Fi / 联系人 / 通话记录 / 短信）的快照不是文件：
-     * 备份前先导出到一个临时目录，整个目录进快照（`as_path = "/"`，快照根就是目录内容）。
+     * 这些快照不是文件：备份前导出到一个临时目录，整个目录进快照（`as_path = "/"`）。
+     * 用目录是为了彩信附件（流复制，不进内存）；导出失败就把 item 标成跳过。
      *
-     * 用目录而不是单文件是为了彩信 —— 附件是独立文件、流复制进去，多大都不占内存。
-     * 一个目标可能有多个 item（短信目标下有 sms / mms 两个），各自一个目录。
-     * 导出失败时把 item 标成跳过 —— Rust 侧看到空 sources 会自己跳。
+     * @param userId 备份针对哪个用户
+     * @param uid 该用户下这个包的 uid（SSAID 表里的 key），为 null 时这一步跳过
      */
-    fun prepareSystemItems(request: RusticBackupRequest): RusticBackupRequest {
+    fun prepareSystemItems(
+        request: RusticBackupRequest,
+        userId: Int,
+        uid: Int?
+    ): RusticBackupRequest {
         val items = request.items.map { item: BackupItemDto ->
             if (item.system != true) return@map item
             val kind = SnapshotKind.of(item.stage) ?: return@map item
 
             val dir = systemDataDir(kind)
-            if (!SystemDataExporter.exportTo(context, kind, dir)) {
+            if (!SystemDataExporter.exportTo(context, kind, dir, userId, uid)) {
                 dir.deleteRecursively()
-                return@map item.copy(skipReason = "导出失败")
+                // 没条目不是出错：SSAID 要等应用第一次读 ANDROID_ID 才会生成
+                return@map item.copy(skipReason = SystemDataExporter.failureReason(kind))
             }
             item.copy(
                 sources = listOf(dir.absolutePath),

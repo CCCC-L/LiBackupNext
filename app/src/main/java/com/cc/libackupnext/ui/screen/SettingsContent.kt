@@ -104,6 +104,7 @@ fun SettingsContent(
 
     var backupSelf by remember { mutableStateOf(backupPrefs.backupSelf) }
     var rescanMedia by remember { mutableStateOf(backupPrefs.rescanMediaAfterRestore) }
+    var restoreSsaid by remember { mutableStateOf(backupPrefs.restoreSsaid) }
     val screenOnEnabled by screenOnSetting.enabled.collectAsState()
     var fetchIconFromRepo by remember { mutableStateOf(backupPrefs.fetchIconFromRepo) }
     var checkUpdateOnLaunch by remember { mutableStateOf(viewPrefs.checkUpdateOnLaunch) }
@@ -236,6 +237,22 @@ fun SettingsContent(
                             onCheckedChange = {
                                 rescanMedia = it
                                 backupPrefs.rescanMediaAfterRestore = it
+                            }
+                        )
+                    }
+                )
+            },
+            { shape ->
+                SettingsCard(
+                    shape = shape,
+                    title = "恢复SSAID",
+                    subtitle = "重启后生效，重启前请勿打开刚恢复的应用。",
+                    trailing = {
+                        Switch(
+                            checked = restoreSsaid,
+                            onCheckedChange = {
+                                restoreSsaid = it
+                                backupPrefs.restoreSsaid = it
                             }
                         )
                     }

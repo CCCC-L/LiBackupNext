@@ -48,6 +48,7 @@ class BackupUseCaseTest {
         override var keepScreenOn: Boolean = false
         override var fetchIconFromRepo: Boolean = false
         override var rescanMediaAfterRestore: Boolean = false
+        override var restoreSsaid: Boolean = false
         private val extraDirsState = MutableStateFlow<Set<String>>(emptySet())
         override var extraDirs: Set<String>
             get() = extraDirsState.value

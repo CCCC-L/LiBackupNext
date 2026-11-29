@@ -211,6 +211,8 @@ fun BackupBatchScreen(
     var cleanedBackups by remember { mutableStateOf(0) }
     /** 远程仓库连接中断：弹窗改中断态，只留一行提示；错误原文走日志。 */
     var connectionInterrupted by remember { mutableStateOf(false) }
+    /** 这一批恢复写了 SSAID：完成文案要补一句「重启后生效」。 */
+    var ssaidRebootNeeded by remember { mutableStateOf(false) }
 
     // 删除 / 覆盖备份要双击确认
     val doubleClickGuard = rememberDoubleClickGuard()
@@ -813,13 +815,16 @@ fun BackupBatchScreen(
 
     fun startRestore(resume: Boolean = false) {
         val (items, _) = resolveBatch(BatchAction.RESTORE, resume) ?: return
+        ssaidRebootNeeded = false
         runBatch(
             title = "正在恢复",
             doneTitle = "恢复成功",
             isRestore = true,
             list = items,
             stepsOf = { item ->
-                item.entry?.let { planner.restoreSteps(it, item.kinds) } ?: emptyList()
+                item.entry?.let {
+                    planner.restoreSteps(restoreCase.plannedSnapshots(it, item.kinds))
+                } ?: emptyList()
             }
         ) { item, onProgress ->
             val entry = item.entry
@@ -830,7 +835,10 @@ fun BackupBatchScreen(
                 groups = item.kinds,
                 installed = !item.app.onlyInBackup,
                 onProgress = onProgress
-            )
+            ).map { needsReboot ->
+                // 任意一个应用写了设备标识，整批完成后都要重启才生效
+                if (needsReboot) ssaidRebootNeeded = true
+            }
         }
     }
 
@@ -1109,7 +1117,12 @@ fun BackupBatchScreen(
                 showProgress = false
                 connectionInterrupted = false
             },
-            connectionInterrupted = connectionInterrupted
+            connectionInterrupted = connectionInterrupted,
+            footerHint = if (ssaidRebootNeeded) {
+                "设备标识已写入，重启手机后生效；重启前请不要打开刚恢复的应用。"
+            } else {
+                null
+            }
         )
     }
 

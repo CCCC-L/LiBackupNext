@@ -136,3 +136,15 @@ data class MmsPartDto(
     val fields: Map<String, String>,
     val dataFile: String? = null
 )
+
+// ==================== ssaid.json ====================
+
+/**
+ * 一个应用的 SSAID：只存 `value`（唯一不可再生的内容）和 `package`（系统写的备注）。
+ * 不存 uid —— 每次重装都会变，恢复按本机当前 uid 写。
+ */
+@Serializable
+data class SsaidBackupFile(
+    @SerialName("package") val packageName: String,
+    val value: String
+)

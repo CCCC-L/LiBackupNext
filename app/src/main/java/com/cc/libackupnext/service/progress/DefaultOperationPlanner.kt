@@ -2,6 +2,7 @@ package com.cc.libackupnext.service.progress
 
 import com.cc.libackupnext.data.BackupEntry
 import com.cc.libackupnext.data.BackupGroup
+import com.cc.libackupnext.data.BackupSnapshot
 import com.cc.libackupnext.data.BackupStep
 import com.cc.libackupnext.data.BackupStepStatus
 import com.cc.libackupnext.data.SnapshotKind
@@ -14,10 +15,10 @@ import com.cc.libackupnext.data.BackupProgress
 object DefaultOperationPlanner : OperationPlanner {
 
     /**
-     * 进度弹窗的步骤顺序：目录 → apk → obb → 权限 → user → user_de → data → 系统数据。
+     * 进度弹窗的步骤顺序：目录 → apk → obb → 权限 → user → user_de → ssaid → data → 系统数据。
      *
-     * 系统数据（Wi-Fi / 联系人 / 通话记录）两种模式都排在最后 —— 它们各自一个快照，
-     * 不和应用的那几步混在一起。
+     * SSAID 跟着 user 走，所以排在 user_de 后面、data 前面，不和固定目标混在一起；
+     * 固定目标（Wi-Fi / 联系人 / 通话记录 / 短彩信）两种模式都排在最后 —— 它们各自一个快照。
      */
     private val STEP_ORDER = listOf(
         SnapshotKind.DIR,
@@ -26,6 +27,7 @@ object DefaultOperationPlanner : OperationPlanner {
         SnapshotKind.PERMISSIONS,
         SnapshotKind.USER,
         SnapshotKind.USER_DE,
+        SnapshotKind.SSAID,
         SnapshotKind.DATA,
         SnapshotKind.WIFI,
         SnapshotKind.CONTACTS,
@@ -39,8 +41,8 @@ object DefaultOperationPlanner : OperationPlanner {
         STEP_ORDER.filter { kind -> groups.any { it.covers(kind) } }
             .map { BackupStep(it, BackupStepStatus.WAITING) }
 
-    override fun restoreSteps(entry: BackupEntry, groups: Set<BackupGroup>): List<BackupStep> {
-        val kinds = entry.selectedSnapshots(groups).mapNotNull { it.kind() }.toSet()
+    override fun restoreSteps(snapshots: List<BackupSnapshot>): List<BackupStep> {
+        val kinds = snapshots.mapNotNull { it.kind() }.toSet()
         val steps = STEP_ORDER.filter { it in kinds }.map { BackupStep(it, BackupStepStatus.WAITING) }
         // 目录恢复完还要重建媒体索引：这一步真实存在，列出来让用户看见
         return if (SnapshotKind.DIR in kinds) {

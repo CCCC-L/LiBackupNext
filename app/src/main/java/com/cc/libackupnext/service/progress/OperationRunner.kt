@@ -18,9 +18,9 @@ sealed interface OperationOutcome {
     /**
      * 成功。
      *
-     * 不携带返回值：备份返回清理条数、恢复返回 Unit、删除返回删除数量，
+     * 不携带返回值：备份返回清理条数、恢复返回是否需要重启、删除返回删除数量，
      * 三者语义不同，强行统一只会逼调用方写 `.map { 0 }`。
-     * 需要具体结果的地方在 `execute` 里就地处理（比如清理条数的 toast）。
+     * 需要具体结果的地方在 `execute` 里就地处理（比如清理条数的 toast、重启提示）。
      */
     data object Success : OperationOutcome
 

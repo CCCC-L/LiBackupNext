@@ -257,6 +257,19 @@ internal class RusticRequestBuilder(
                     description = descriptionOf(SnapshotKind.USER_DE.key)
                 )
             )
+
+            // SSAID 跟着 user 一起走：它是应用判断「还是不是同一台设备」的标识，
+            // 属于运行时状态而不是外部存储。sources 留空，由 RusticServer 导出后填。
+            items.add(
+                item(
+                    stage = SnapshotKind.SSAID.key,
+                    label = labelOf(SnapshotKind.SSAID.key, "$packageName:${SnapshotKind.SSAID.key}"),
+                    tags = tagsOf(SnapshotKind.SSAID.key, tags),
+                    sources = emptyList(),
+                    asPath = "${SnapshotKind.SSAID.key}.json",
+                    description = descriptionOf(SnapshotKind.SSAID.key)
+                ).copy(system = true)
+            )
         }
 
         if (options.data) {

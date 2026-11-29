@@ -123,6 +123,14 @@ interface RestorePrefs {
      * 文件），要不要付这个代价交给用户决定。
      */
     var rescanMediaAfterRestore: Boolean
+
+    /**
+     * 恢复应用数据时，是否把 SSAID（设备标识）一起写回系统。
+     *
+     * 默认关闭：它改的是系统文件、要重启才生效，不该在用户不知情时发生。
+     * 备份端不受它影响 —— 备份是只读的，有没有开关都会带上。
+     */
+    var restoreSsaid: Boolean
 }
 
 /**
