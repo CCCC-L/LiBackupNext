@@ -53,6 +53,7 @@ private object Keys {
     const val FETCH_ICON_FROM_REPO = "fetch_icon_from_repo"
     const val PAUSED_APPS = "paused_apps"
     const val BLOCKLIST = "blocklist"
+    const val APP_TAGS = "app_tags"
     const val EXTRA_DIRS = "extra_dirs"
     const val CHECK_UPDATE_ON_LAUNCH = "check_update_on_launch"
     const val COLOR_SEED = "color_seed"
@@ -293,6 +294,42 @@ internal class SharedBlocklistPrefs(context: Context) : BlocklistPrefs {
     private fun read(): Set<String> =
         // 返回的可能是内部引用，拷贝一份
         prefs.getStringSet(Keys.BLOCKLIST, null)?.toSet() ?: emptySet()
+}
+
+internal class SharedAppTagsPrefs(context: Context) : AppTagsPrefs {
+
+    private val prefs = PrefsFile.of(context)
+
+    private val state = MutableStateFlow(read())
+
+    override val tags: StateFlow<Map<String, Set<String>>> = state.asStateFlow()
+
+    override fun replace(tags: Map<String, Set<String>>) {
+        val cleaned = tags
+            .mapValues { (_, value) -> value.filter { it.isNotBlank() }.toSet() }
+            .filterValues { it.isNotEmpty() }
+        // 没有变化就不写盘
+        if (cleaned == state.value) return
+        if (cleaned.isEmpty()) {
+            prefs.edit { remove(Keys.APP_TAGS) }
+        } else {
+            prefs.edit {
+                // Set 在 JSON 里没有原生表示，落成数组
+                putString(
+                    Keys.APP_TAGS,
+                    cleaned.mapValues { (_, value) -> value.toList() }.toJsonText()
+                )
+            }
+        }
+        state.value = cleaned
+    }
+
+    private fun read(): Map<String, Set<String>> = runCatching {
+        prefs.getString(Keys.APP_TAGS, null)
+            ?.parseJson<Map<String, List<String>>>()
+            ?.mapValues { (_, value) -> value.toSet() }
+            .orEmpty()
+    }.getOrDefault(emptyMap())
 }
 
 internal class SharedPendingBatchStore(context: Context) : PendingBatchStore {

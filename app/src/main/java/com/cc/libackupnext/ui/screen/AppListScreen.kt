@@ -62,6 +62,7 @@ import com.cc.libackupnext.ui.HomeTab
 import com.cc.libackupnext.ui.MainViewModel
 import com.cc.libackupnext.ui.SortMenuExtra
 import com.cc.libackupnext.ui.component.countText
+import com.cc.libackupnext.ui.di.LocalAppTags
 import com.cc.libackupnext.ui.di.LocalBackupTargets
 import com.cc.libackupnext.ui.di.LocalBlocklist
 import com.cc.libackupnext.ui.di.LocalDeviceGateway
@@ -70,6 +71,7 @@ import com.cc.libackupnext.ui.di.LocalRepoDisplay
 import com.cc.libackupnext.ui.di.LocalRepoReader
 import com.cc.libackupnext.ui.di.LocalViewPrefs
 import com.cc.libackupnext.ui.dialog.PendingRetryDialog
+import com.cc.libackupnext.ui.dialog.TagFilterDialog
 import com.cc.libackupnext.ui.theme.TabScrollDurationMs
 import com.cc.libackupnext.ui.theme.pageTransitionSpec
 import com.cc.libackupnext.ui.util.sortTimeLabel
@@ -95,12 +97,14 @@ private fun appListViewModel(): MainViewModel {
     val repoDisplay = LocalRepoDisplay.current
     val device = LocalDeviceGateway.current
     val blocklist = LocalBlocklist.current
+    val appTags = LocalAppTags.current
     return viewModel(
         factory = viewModelFactory {
             initializer {
                 val application = this[APPLICATION_KEY] as Application
                 MainViewModel(
-                    application, reader, viewPrefs, pendingBatch, repoDisplay, device, blocklist
+                    application, reader, viewPrefs, pendingBatch, repoDisplay, device,
+                    blocklist, appTags
                 )
             }
         }
@@ -132,6 +136,10 @@ fun AppListScreen(
     val loadError by viewModel.loadError.collectAsState()
     val isSearching by viewModel.isSearching.collectAsState()
     val searchQueryText by viewModel.searchQuery.collectAsState()
+    // 标签筛选：当前条件（同时具备）+ 每个标签命中多少应用
+    val tagFilter by viewModel.tagFilter.collectAsState()
+    val tagCounts by viewModel.tagCounts.collectAsState()
+    var showTagFilter by remember { mutableStateOf(false) }
     val scrollTrigger by viewModel.scrollToTopTrigger.collectAsState()
     val pendingBatch by viewModel.pendingBatch.collectAsState()
     val pendingRetryCount = pendingBatch?.items?.size ?: 0
@@ -193,6 +201,10 @@ fun AppListScreen(
     // 系统数据页也没有排序按钮：和设置页一样，中间按钮跟着手指收起
     val othersWeight: () -> Float = {
         (1f - abs(pagerPosition - HomeTab.OTHERS.ordinal)).coerceIn(0f, 1f)
+    }
+    // 「按标签筛选」按钮只有应用页有：从应用页滑走时跟着手指收起，和其他按钮同一套擦除
+    val appsWeight: () -> Float = {
+        (1f - pagerPosition).coerceIn(0f, 1f)
     }
 
     // 点底栏切页签 → 滚到对应页。
@@ -499,7 +511,9 @@ fun AppListScreen(
                     }
                 },
                 onOpenAppDetail = { app -> openDetail(app, fromBatch = true) },
-                listState = batchListState
+                listState = batchListState,
+                // 筛选弹窗挂在列表页这一层，批量页只负责发信号
+                onOpenTagFilter = { showTagFilter = true }
             )
 
             AppRoute.DETAIL -> pageApp?.let { current ->
@@ -563,6 +577,13 @@ fun AppListScreen(
                         } else {
                             SortMenuExtra.NONE
                         },
+                        // 标签是应用概念：文件夹页没有可筛的标签
+                        onFilterByTag = if (tab == HomeTab.APPS) {
+                            { showTagFilter = true }
+                        } else {
+                            null
+                        },
+                        filterWeight = appsWeight,
                         // 连续权重：拖动时按钮宽度跟着手指走，而不是过半才补一段动画
                         searchWeight = { 1f - settingsWeight() },
                         userWeight = { (HomeTab.OTHERS.ordinal - pagerPosition).coerceIn(0f, 1f) },
@@ -756,6 +777,21 @@ fun AppListScreen(
                 }
             }
         }
+    }
+
+    // 按标签筛选：点标签即时生效；确定保留、取消 / 点空白清除
+    if (showTagFilter) {
+        TagFilterDialog(
+            counts = tagCounts,
+            selected = tagFilter,
+            countFor = viewModel::countForTags,
+            onSelect = { viewModel.setTagFilter(it) },
+            onConfirm = { showTagFilter = false },
+            onClear = {
+                viewModel.setTagFilter(emptySet())
+                showTagFilter = false
+            }
+        )
     }
 
     // 确认窗放在页面栈之外：切页签 / 转场都不影响它

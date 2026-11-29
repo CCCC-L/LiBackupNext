@@ -99,6 +99,7 @@ import com.cc.libackupnext.ui.di.LocalRestoreUseCase
 import com.cc.libackupnext.ui.dialog.AddToBlocklistDialog
 import com.cc.libackupnext.ui.dialog.BackupHelpDialog
 import com.cc.libackupnext.ui.dialog.BackupProgressDialog
+import com.cc.libackupnext.ui.dialog.EditTagsDialog
 import com.cc.libackupnext.ui.dialog.ProgressSection
 import com.cc.libackupnext.ui.dialog.rememberDoubleClickGuard
 import com.cc.libackupnext.ui.theme.heighLightColor
@@ -141,7 +142,9 @@ fun BackupBatchScreen(
     onBack: () -> Unit,
     onSwitchMode: () -> Unit,
     onOpenAppDetail: (AppInfo) -> Unit,
-    listState: LazyListState
+    listState: LazyListState,
+    /** 打开「按标签筛选」弹窗；弹窗挂在列表页那一层，这里只发信号。 */
+    onOpenTagFilter: (() -> Unit)? = null
 ) {
     val targets = tab.targets
     val context = LocalContext.current
@@ -165,6 +168,8 @@ fun BackupBatchScreen(
     val extraDirs by backupTargets.dirs.collectAsState()
     val users by viewModel.users.collectAsState()
     val currentUserId by viewModel.currentUserId.collectAsState()
+    // 标签：多选的「标签」菜单要拿全量 map 当草稿起点
+    val tagMap by viewModel.tagMap.collectAsState()
     // 别的用户空间里的目录存在性（root 探的）；表变了行要重算
     val dirExistsMap by viewModel.dirExistsMap.collectAsState()
 
@@ -856,6 +861,8 @@ fun BackupBatchScreen(
     var showHelp by remember { mutableStateOf(false) }
     // 加入黑名单前的确认：会把应用从所有列表里拿掉
     var showBlocklistConfirm by remember { mutableStateOf(false) }
+    // 批量改标签
+    var showTagsDialog by remember { mutableStateOf(false) }
 
     // 页面被销毁（切用户等）时别把前台服务和通知留在通知栏
     DisposableEffect(Unit) {
@@ -902,6 +909,8 @@ fun BackupBatchScreen(
                 } else {
                     SortMenuExtra.NONE
                 },
+                // 标签是应用概念：文件 / 系统数据目标的批量页没有可筛的标签
+                onFilterByTag = if (targets.any { it.isApp }) onOpenTagFilter else null,
                 searchOpen = searchOpen,
                 searchQueryText = searchQuery,
                 onToggleSearch = {
@@ -918,9 +927,17 @@ fun BackupBatchScreen(
                         visibleApps.all { it.packageName in multiSelected },
                 onSelectAll = { selectAllVisible() },
                 onInvert = { invertSelection() },
-                // 只有应用页有黑名单；文件页的多选是一批路径，加进去没意义
+                // 只有应用页有黑名单和标签；文件页的多选是一批路径，两个概念都不适用
                 selectionMoreMenuContent = if (targets.any { it.isApp }) {
                     { onDismiss ->
+                        DropdownMenuItem(
+                            text = { Text("标签（${multiSelected.size}）") },
+                            enabled = multiSelected.isNotEmpty(),
+                            onClick = {
+                                onDismiss()
+                                showTagsDialog = true
+                            }
+                        )
                         DropdownMenuItem(
                             text = { Text("加入黑名单（${multiSelected.size}）") },
                             enabled = multiSelected.isNotEmpty(),
@@ -1093,6 +1110,25 @@ fun BackupBatchScreen(
                 connectionInterrupted = false
             },
             connectionInterrupted = connectionInterrupted
+        )
+    }
+
+    if (showTagsDialog) {
+        // 用 apps 而不是 visibleApps：搜索后已选的行可能不可见
+        val selectedPackages = apps
+            .filter { it.packageName in multiSelected }
+            .map { it.packageName }
+        val usage = remember(tagMap) { viewModel.tagUsage() }
+        EditTagsDialog(
+            packages = selectedPackages,
+            tagMap = tagMap,
+            allTags = viewModel.allTags(),
+            usage = usage,
+            onConfirm = { tags ->
+                viewModel.setTags(selectedPackages, tags)
+                showTagsDialog = false
+            },
+            onDismiss = { showTagsDialog = false }
         )
     }
 

@@ -6,6 +6,7 @@ import com.cc.libackupnext.data.prefs.PendingBatchStore
 import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.data.prefs.ViewPrefs
 import com.cc.libackupnext.service.blocklist.Blocklist
+import com.cc.libackupnext.service.tags.AppTags
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.DirectoryBrowser
 import com.cc.libackupnext.service.gateway.RepoAdmin
@@ -107,4 +108,9 @@ val LocalPendingBatchStore = staticCompositionLocalOf<PendingBatchStore> {
 /** 黑名单：加入 / 移出。界面不直接改 prefs，理由同 [LocalBackupTargets]。 */
 val LocalBlocklist = staticCompositionLocalOf<Blocklist> {
     error("Blocklist 未提供：请确认 AppRoot 里有 CompositionLocalProvider")
+}
+
+/** 标签：批量改标签 / 按标签筛选。界面不直接改 prefs，理由同 [LocalBlocklist]。 */
+val LocalAppTags = staticCompositionLocalOf<AppTags> {
+    error("AppTags 未提供：请确认 AppRoot 里有 CompositionLocalProvider")
 }
