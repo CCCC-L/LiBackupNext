@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
@@ -56,7 +57,9 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.cc.libackupnext.ui.component.CheckboxMenuItem
 import com.cc.libackupnext.ui.theme.IconSlotWidth
 import com.cc.libackupnext.ui.theme.SearchButtonHideMs
@@ -131,8 +134,8 @@ fun AppTopBar(
     searchQueryText: String? = null,
     onToggleSearch: (() -> Unit)? = null,
     onSearchQueryChange: ((String) -> Unit)? = null,
-    /** 标题字号，子页面可以传小一点的样式。 */
-    titleStyle: TextStyle = MaterialTheme.typography.titleLarge,
+    /** 标题字号 */
+    titleStyle: TextStyle = MaterialTheme.typography.titleLarge.copy(fontSize = 18.sp),
     /** 多选模式：标题换成「已选择 N 项」，右侧按钮换成全选 / 反选。 */
     selectionMode: Boolean = false,
     /** 多选里选了多少项。 */
@@ -170,6 +173,13 @@ fun AppTopBar(
      * 搜索按钮始终由顶栏统一渲染，展开搜索栏时在自己槽位内擦除让位。
      */
     customActions: (@Composable RowScope.() -> Unit)? = null,
+    /**
+     * 顶栏内容整体上移的量：只改绘制位置和命中区，栏在布局里占的高度不变，
+     * 所以下面列表的位置不受影响（列表顶部间距归 [PageContentTopPadding] 管）。
+     *
+     * 文件夹选择弹窗传 0：那个窗口没有系统状态栏，栏内容就该在栏里居中。
+     */
+    contentLift: Dp = 6.dp,
     /** Dialog 是独立窗口且外层已做过 statusBarsPadding，传零 inset 免得顶栏再下沉一次。 */
     windowInsets: WindowInsets = TopAppBarDefaults.windowInsets
 ) {
@@ -325,6 +335,7 @@ fun AppTopBar(
     val menuColor = MaterialTheme.colorScheme.surfaceContainerHigh
 
     TopAppBar(
+        modifier = Modifier.offset(y = -contentLift),
         colors = TopAppBarDefaults.topAppBarColors(containerColor = pageBackground),
         windowInsets = windowInsets,
         navigationIcon = {
@@ -682,7 +693,7 @@ private fun BoxScope.TitleText(
     val p = progress.coerceIn(0f, 1f)
     Text(
         text = text,
-        fontWeight = FontWeight.Bold,
+        fontWeight = FontWeight.SemiBold,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         style = style,

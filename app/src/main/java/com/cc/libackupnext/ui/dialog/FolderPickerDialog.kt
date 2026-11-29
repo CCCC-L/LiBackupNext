@@ -376,6 +376,8 @@ fun FolderPickerDialog(
             onSearchQueryChange = { query = it },
             // Dialog 是独立窗口，Surface 已让开状态栏，别让 TopAppBar 再吃一次 inset
             windowInsets = WindowInsets(0, 0, 0, 0),
+            // 这里没有系统状态栏，栏内容就该在栏里居中，不做主页那 6dp 的上移
+            contentLift = 0.dp,
             // 排序 / 用户切换 / 更多菜单对目录浏览都没用，换成自己的两个按钮；
             // 搜索按钮由 AppTopBar 统一渲染，展开搜索栏时在槽位内擦除，
             // 右边缘贴着新建按钮，不会飞到屏幕右边

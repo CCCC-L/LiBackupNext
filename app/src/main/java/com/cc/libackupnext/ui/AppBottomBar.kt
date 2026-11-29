@@ -62,8 +62,8 @@ val BottomBarContentSpace: Dp = BOTTOM_BAR_HEIGHT + BOTTOM_BAR_EXTRA_SPACE
 /** 页面内容的左右内边距。 */
 val PageContentHorizontalPadding: Dp = 16.dp
 
-/** 页面内容的顶部内边距。 */
-val PageContentTopPadding: Dp = 8.dp
+/** 页面内容的顶部内边距。*/
+val PageContentTopPadding: Dp = 4.dp
 
 /**
  * 列表页、文件页、设置页共用的内容内边距：底部专门给悬浮底栏让位。
