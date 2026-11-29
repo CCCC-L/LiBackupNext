@@ -4,8 +4,10 @@ import com.cc.libackupnext.data.AppInfo
 import com.cc.libackupnext.data.BackupEntry
 import com.cc.libackupnext.data.BackupGroup
 import com.cc.libackupnext.data.BackupProgress
+import com.cc.libackupnext.data.BackupSnapshot
 import com.cc.libackupnext.data.BackupTarget
 import com.cc.libackupnext.data.SnapshotKind
+import com.cc.libackupnext.data.kind
 import com.cc.libackupnext.data.prefs.RestorePrefs
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.RepoWriter
@@ -27,10 +29,14 @@ import com.cc.libackupnext.util.AppLog
  */
 interface RestoreUseCase {
 
+    /** 这次真正要恢复的快照（已按设置剔除 SSAID）；进度列表和请求都用它，过滤只有这一处。 */
+    fun plannedSnapshots(entry: BackupEntry, groups: Set<BackupGroup>): List<BackupSnapshot>
+
     /**
      * 恢复一行里勾选的快照。
      *
      * @param installed 应用当前是否已安装（未安装且没勾 apk 时无法恢复数据）
+     * @return 成功时返回**是否需要重启**：写了 SSAID 就是 true，重启后才生效
      */
     suspend fun restore(
         app: AppInfo,
@@ -38,7 +44,7 @@ interface RestoreUseCase {
         groups: Set<BackupGroup>,
         installed: Boolean,
         onProgress: (BackupProgress) -> Unit = {}
-    ): Result<Unit>
+    ): Result<Boolean>
 }
 
 /**
@@ -57,17 +63,34 @@ internal class DefaultRestoreUseCase(
     private val prefs: RestorePrefs,
 ) : RestoreUseCase {
 
+    /**
+     * 设置里没开「恢复应用设备标识」时要剔掉的样子。
+     */
+    private val excludedKinds: Set<SnapshotKind>
+        get() = if (prefs.restoreSsaid) emptySet() else SSAID_KINDS
+
+    override fun plannedSnapshots(
+        entry: BackupEntry,
+        groups: Set<BackupGroup>
+    ): List<BackupSnapshot> =
+        entry.selectedSnapshots(groups).filterNot { it.kind() in excludedKinds }
+
     override suspend fun restore(
         app: AppInfo,
         entry: BackupEntry,
         groups: Set<BackupGroup>,
         installed: Boolean,
         onProgress: (BackupProgress) -> Unit
-    ): Result<Unit> {
-        val selected = entry.selectedSnapshots(groups)
+    ): Result<Boolean> {
         planner.restoreBlockedReason(entry, groups, installed)?.let {
             return Result.failure(IllegalStateException(it))
         }
+
+        // SSAID 要改系统文件、还得重启，只在用户明确打开开关时才写。
+        // 剔除之后请求里没有它，root 侧自然就不会碰 settings_ssaid.xml
+        val toRestore = plannedSnapshots(entry, groups)
+        // 剔完之后还剩 SSAID，才说明这次真的写了系统文件
+        val needsReboot = toRestore.any { it.kind() == SnapshotKind.SSAID }
 
         // 恢复前先停掉应用：一边写一边被覆盖会拿到半新半旧的数据
         // （目录 / 系统数据不是应用，没有进程可停）
@@ -75,14 +98,14 @@ internal class DefaultRestoreUseCase(
             device.stop(app.packageName, app.userId)
         }
 
-        val result = writer.restoreSnapshots(app, selected, onProgress)
+        val result = writer.restoreSnapshots(app, toRestore, onProgress)
 
         // 快照声明的大小和实际恢复出来的文件数是两条独立证据：
         // 声明 0 说明备份本身是空的，声明正常但目录里没文件说明恢复没写进去
         AppLog.i(
             TAG,
-            "恢复 ${app.packageName}：快照 ${selected.size} 条，" +
-                    "声明大小 ${selected.sumOf { it.size }} 字节"
+            "恢复 ${app.packageName}：快照 ${toRestore.size} 条，" +
+                    "声明大小 ${toRestore.sumOf { it.size }} 字节"
         )
 
         // 目录恢复成功后它又回到磁盘上了，顺手加回备份目标：否则这一行会一直是
@@ -95,7 +118,7 @@ internal class DefaultRestoreUseCase(
             }
         }
 
-        return result
+        return result.map { needsReboot }
     }
 
     /**
@@ -133,5 +156,8 @@ internal class DefaultRestoreUseCase(
 
     private companion object {
         const val TAG = "RestoreUseCase"
+
+        /** 设置里没开「恢复SSAID」时要剔掉的样子。 */
+        val SSAID_KINDS = setOf(SnapshotKind.SSAID)
     }
 }

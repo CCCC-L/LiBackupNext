@@ -75,8 +75,7 @@ class OperationPlanTest {
         val entry = entry(SnapshotKind.APK, SnapshotKind.USER)
         // 勾了 data，但这条备份里没有 data 快照
         val steps = DefaultOperationPlanner.restoreSteps(
-            entry,
-            setOf(BackupGroup.APK, BackupGroup.USER, BackupGroup.DATA)
+            entry.selectedSnapshots(setOf(BackupGroup.APK, BackupGroup.USER, BackupGroup.DATA))
         )
 
         assertEquals(listOf(SnapshotKind.APK, SnapshotKind.USER), steps.map { it.kind })

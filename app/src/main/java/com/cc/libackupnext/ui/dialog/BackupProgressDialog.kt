@@ -87,7 +87,9 @@ fun BackupProgressDialog(
     onDismiss: () -> Unit,
     /** 远程仓库连接中断：弹窗内改标题 + 一行红色提示。 */
     connectionInterrupted: Boolean = false,
-    errorDetail: String? = null
+    errorDetail: String? = null,
+    /** 完成后追加在最下面的一行提示（如「设备标识已写入，重启后生效」）。 */
+    footerHint: String? = null
 ) {
     // 有文件读不出来就不能说「成功」：快照是建出来了，但里面少了东西
     val unreadable = unreadableFiles(sections)
@@ -206,6 +208,17 @@ fun BackupProgressDialog(
                 text = errorText,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error
+            )
+        }
+
+        // 跑完才提示：进行中写这句会让用户以为「已经生效了」
+        val hint = footerHint?.takeIf { it.isNotBlank() && !effectiveRunning }
+        if (hint != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = hint,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
             )
         }
 

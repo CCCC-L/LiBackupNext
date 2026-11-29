@@ -138,7 +138,8 @@ class RestoreUseCaseTest {
     }
 
     private class FakeRestorePrefs(
-        override var rescanMediaAfterRestore: Boolean = true
+        override var rescanMediaAfterRestore: Boolean = true,
+        override var restoreSsaid: Boolean = false
     ) : RestorePrefs
 
     private fun entry(label: String, id: String = "s1") = BackupEntry(
@@ -258,5 +259,53 @@ class RestoreUseCaseTest {
 
         assertTrue(result.isFailure)
         assertFalse("失败说明目录没写回去，不该变成目标", path in targets.dirs.value)
+    }
+
+    // ==================== SSAID ====================
+
+    /** user + ssaid 两个快照，模拟升级后新产生的备份。 */
+    private fun entryWithSsaid() = BackupEntry(
+        title = "测试",
+        time = 0,
+        snapshots = listOf(
+            BackupSnapshot(id = "u", label = "com.test:user", tags = "", time = 0),
+            BackupSnapshot(id = "s", label = "com.test:ssaid", tags = "", time = 0)
+        )
+    )
+
+    @Test
+    fun `开关关闭时 SSAID 不进请求，也不需要重启`() = runBlocking {
+        val writer = FakeWriter()
+
+        val result = useCase(writer, FakeTargets()).restore(
+            app = app(),
+            entry = entryWithSsaid(),
+            groups = setOf(BackupGroup.USER),
+            installed = true
+        )
+
+        assertTrue(result.isSuccess)
+        assertEquals(false, result.getOrNull())
+        assertEquals(listOf("u"), writer.restoredIds)
+    }
+
+    @Test
+    fun `开关打开时 SSAID 一起恢复，并要求重启`() = runBlocking {
+        val writer = FakeWriter()
+
+        val result = useCase(
+            writer,
+            FakeTargets(),
+            prefs = FakeRestorePrefs(restoreSsaid = true)
+        ).restore(
+            app = app(),
+            entry = entryWithSsaid(),
+            groups = setOf(BackupGroup.USER),
+            installed = true
+        )
+
+        assertTrue(result.isSuccess)
+        assertEquals(true, result.getOrNull())
+        assertEquals(listOf("u", "s"), writer.restoredIds)
     }
 }
