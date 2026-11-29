@@ -449,6 +449,11 @@ fun AppListScreen(
         route = AppRoute.ABOUT
     }
 
+    // 设置页返回键回应用页
+    BackHandler(enabled = route == AppRoute.LIST && tab == HomeTab.SETTINGS) {
+        tab = HomeTab.APPS
+    }
+
     // 页面内容单独记一份：切用户时 AppInfo 变了但页面不变，避免重放进入动画
     var pageApp by remember { mutableStateOf<AppInfo?>(null) }
     LaunchedEffect(selectedApp) {
