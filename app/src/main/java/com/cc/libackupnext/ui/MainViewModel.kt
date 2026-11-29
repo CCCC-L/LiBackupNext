@@ -21,6 +21,7 @@ import com.cc.libackupnext.data.prefs.PendingBatchStore
 import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.data.prefs.ViewPrefs
 import com.cc.libackupnext.service.blocklist.Blocklist
+import com.cc.libackupnext.service.tags.AppTags
 import com.cc.libackupnext.service.gateway.BackendErrors
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.RepoReader
@@ -34,9 +35,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -59,6 +63,7 @@ class MainViewModel(
     private val repoDisplay: RepoDisplay,
     private val device: DeviceGateway,
     private val blocklist: Blocklist,
+    private val appTags: AppTags,
 ) : AndroidViewModel(application) {
 
     // ==================== 应用数据 ====================
@@ -149,6 +154,66 @@ class MainViewModel(
      * 的应用排到最前面，方便一眼找出备份过之后又更新过的。
      */
     var pinDifferentVersions = MutableStateFlow(false)
+
+    // ==================== 标签 ====================
+    /** 包名 -> 标签。列表、详情页、批量页的编辑弹窗共用这一份。 */
+    val tagMap: StateFlow<Map<String, Set<String>>> get() = appTags.map
+
+    /**
+     * 当前生效的标签筛选条件：**同时具备**这些标签的应用才显示。空集 = 不过滤。
+     */
+    var tagFilter = MutableStateFlow<Set<String>>(emptySet())
+
+    /**
+     * 当前列表里出现过的标签 -> 命中应用数。
+     *
+     * 筛选用它而不是全量标签库：一个标签只挂在已卸载的应用上时，列出来只会得到 0 个结果。
+     * 编辑弹窗才用全量库（`allTags()`）—— 那种标签还要能复用。
+     */
+    val tagCounts: StateFlow<Map<String, Int>> = combine(
+        _allApps, blocklist.keys, showSystemApps, appTags.map
+    ) { apps, blocked, system, _ ->
+        val counts = HashMap<String, Int>()
+        apps.asSequence()
+            .filter { system || !it.isSystem }
+            .filter { it.packageName !in blocked }
+            .forEach { app ->
+                appTags.tagsOf(app.packageName).forEach { tag ->
+                    counts[tag] = (counts[tag] ?: 0) + 1
+                }
+            }
+        counts
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    /** 标签库里的全部标签（编辑弹窗用），已按拼音序排好。 */
+    fun allTags(): List<String> = appTags.allTags()
+
+    /** 标签 -> 有多少应用在用，编辑弹窗建议 chip 上的小数字。 */
+    fun tagUsage(): Map<String, Int> = appTags.usageCounts()
+
+    /** 设 / 清标签筛选条件。 */
+    fun setTagFilter(tags: Set<String>) {
+        if (tagFilter.value == tags) return
+        tagFilter.value = tags
+        applyFiltersAndSort()
+    }
+
+    /** 这批应用的标签整体换成 [tags]（覆盖写）。 */
+    fun setTags(packages: Collection<String>, tags: Set<String>) {
+        appTags.set(packages, tags)
+    }
+
+    /** 同时具备 [tags] 的应用有多少个（筛选弹窗底部的实时数字）。 */
+    fun countForTags(tags: Set<String>): Int {
+        if (tags.isEmpty()) return 0
+        val blocked = blocklist.keys.value
+        val system = showSystemApps.value
+        return _allApps.value.count { app ->
+            (system || !app.isSystem) &&
+                    app.packageName !in blocked &&
+                    tags.all { it in appTags.tagsOf(app.packageName) }
+        }
+    }
 
     // ==================== 用户列表 ====================
     private val _users = MutableStateFlow<List<UserAccount>>(emptyList())
@@ -284,6 +349,23 @@ class MainViewModel(
                     computeBlocked(_allApps.value, blocked)
                 }
                 applyFiltersAndSort()
+            }
+        }
+
+        // 标签变了：列表要重算（可能正按标签筛选，改完标签结果就不同了）。
+        // 详情页 / 批量页读的是同一个 flow，不用各自再订阅一遍。
+        viewModelScope.launch {
+            appTags.map.drop(1).collect { applyFiltersAndSort() }
+        }
+
+        // 正在筛选的标签消失了（带它的应用全被卸载 / 全被拉黑）：从条件里摘掉。
+        // 否则用户只看到一个永远空着的列表，还不知道为什么。
+        viewModelScope.launch {
+            tagCounts.collect { counts ->
+                val current = tagFilter.value
+                if (current.isEmpty()) return@collect
+                val alive = current.filterTo(HashSet()) { it in counts }
+                if (alive.size != current.size) setTagFilter(alive)
             }
         }
     }
@@ -537,6 +619,13 @@ class MainViewModel(
         val blocked = blocklist.keys.value
         if (blocked.isNotEmpty()) {
             list = list.filterNot { it.packageName in blocked }
+        }
+
+        // 标签筛选放在搜索**之前**：搜索只搜过滤后的内容，这是要的语义。
+        // 也在黑名单之后 —— 被拉黑的应用不该因为带着标签又冒出来。
+        val tags = tagFilter.value
+        if (tags.isNotEmpty()) {
+            list = list.filter { app -> tags.all { it in appTags.tagsOf(app.packageName) } }
         }
 
         val query = searchQuery.value

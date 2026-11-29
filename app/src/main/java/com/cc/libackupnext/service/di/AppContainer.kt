@@ -1,11 +1,13 @@
 package com.cc.libackupnext.service.di
 
 import android.app.Application
+import com.cc.libackupnext.data.prefs.AppTagsPrefs
 import com.cc.libackupnext.data.prefs.BackupPrefs
 import com.cc.libackupnext.data.prefs.BlocklistPrefs
 import com.cc.libackupnext.data.prefs.PendingBatchStore
 import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.data.prefs.RepoPrefs
+import com.cc.libackupnext.data.prefs.SharedAppTagsPrefs
 import com.cc.libackupnext.data.prefs.SharedBackupPrefs
 import com.cc.libackupnext.data.prefs.SharedBlocklistPrefs
 import com.cc.libackupnext.data.prefs.SharedPendingBatchStore
@@ -14,28 +16,30 @@ import com.cc.libackupnext.data.prefs.SharedViewPrefs
 import com.cc.libackupnext.data.prefs.ViewPrefs
 import com.cc.libackupnext.service.blocklist.Blocklist
 import com.cc.libackupnext.service.blocklist.PrefsBlocklist
-import com.cc.libackupnext.service.rclone.RcloneClient
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.DirectoryBrowser
 import com.cc.libackupnext.service.gateway.RepoAdmin
 import com.cc.libackupnext.service.gateway.RepoReader
 import com.cc.libackupnext.service.gateway.RepoWriter
+import com.cc.libackupnext.service.gateway.RootDeviceGateway
 import com.cc.libackupnext.service.gateway.RusticAdminGateway
 import com.cc.libackupnext.service.gateway.RusticReaderGateway
 import com.cc.libackupnext.service.gateway.RusticSession
-import com.cc.libackupnext.service.gateway.RootDeviceGateway
 import com.cc.libackupnext.service.gateway.RusticWriterGateway
 import com.cc.libackupnext.service.media.AndroidMediaRescanner
 import com.cc.libackupnext.service.media.MediaRescanner
 import com.cc.libackupnext.service.progress.DefaultOperationPlanner
 import com.cc.libackupnext.service.progress.OperationPlanner
+import com.cc.libackupnext.service.rclone.RcloneClient
 import com.cc.libackupnext.service.root.RootMediaFileLister
+import com.cc.libackupnext.service.tags.AppTags
+import com.cc.libackupnext.service.tags.PrefsAppTags
+import com.cc.libackupnext.service.target.BackupTargets
+import com.cc.libackupnext.service.target.PrefsBackupTargets
 import com.cc.libackupnext.service.usecase.BackupUseCase
 import com.cc.libackupnext.service.usecase.DefaultBackupUseCase
 import com.cc.libackupnext.service.usecase.DefaultRestoreUseCase
 import com.cc.libackupnext.service.usecase.RestoreUseCase
-import com.cc.libackupnext.service.target.BackupTargets
-import com.cc.libackupnext.service.target.PrefsBackupTargets
 
 /**
  * 依赖容器：应用内唯一的「从哪拿实现」的地方。
@@ -83,6 +87,12 @@ class AppContainer(private val app: Application) {
 
     /** 黑名单：应用列表过滤和加入都走它。 */
     val blocklist: Blocklist by lazy { PrefsBlocklist(blocklistPrefs) }
+
+    /** 标签存储，只有 [appTags] 该拿到它。 */
+    private val appTagsPrefs: AppTagsPrefs by lazy { SharedAppTagsPrefs(app) }
+
+    /** 标签：列表过滤、批量改标签、详情页展示都走它。 */
+    val appTags: AppTags by lazy { PrefsAppTags(appTagsPrefs) }
 
     // ==================== 仓库访问 ====================
 

@@ -10,7 +10,13 @@ import android.provider.ContactsContract
 import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -32,6 +38,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -54,11 +61,14 @@ import com.cc.libackupnext.service.gateway.BackendErrors
 import com.cc.libackupnext.service.gateway.LOCKED_DELETE_MESSAGE
 import com.cc.libackupnext.service.progress.OperationOutcome
 import com.cc.libackupnext.service.progress.OperationRunner
+import com.cc.libackupnext.service.tags.TagOrder
 import com.cc.libackupnext.ui.AppTopBar
 import com.cc.libackupnext.ui.MainViewModel
+import com.cc.libackupnext.ui.PageContentHorizontalPadding
 import com.cc.libackupnext.ui.component.AppDialog
 import com.cc.libackupnext.ui.component.AppListContainer
 import com.cc.libackupnext.ui.component.ConfirmActionDialog
+import com.cc.libackupnext.ui.component.TagChip
 import com.cc.libackupnext.ui.component.countText
 import com.cc.libackupnext.ui.di.LocalBackupUseCase
 import com.cc.libackupnext.ui.di.LocalDeviceGateway
@@ -69,6 +79,7 @@ import com.cc.libackupnext.ui.di.LocalRestoreUseCase
 import com.cc.libackupnext.ui.dialog.AddToBlocklistDialog
 import com.cc.libackupnext.ui.dialog.BackupHelpDialog
 import com.cc.libackupnext.ui.dialog.BackupProgressDialog
+import com.cc.libackupnext.ui.dialog.EditTagsDialog
 import com.cc.libackupnext.ui.dialog.ProgressSection
 import com.cc.libackupnext.ui.dialog.rememberDoubleClickGuard
 import com.cc.libackupnext.ui.screen.detail.BackupEntryRow
@@ -129,6 +140,9 @@ fun AppBackupScreen(
 
     // 帮助对话框显示状态
     var showHelpDialog by remember { mutableStateOf(false) }
+    // 标签编辑弹窗：列表行不显示标签，详情页是唯一能看到 / 改这个应用标签的地方
+    var showTagEditor by remember { mutableStateOf(false) }
+    val tagMap by viewModel.tagMap.collectAsState()
 
     // ==================== 应用状态 ====================
     val currentUserId by viewModel.currentUserId.collectAsState()
@@ -777,22 +791,31 @@ fun AppBackupScreen(
                 .fillMaxSize()
                 .padding(paddingValues),
             header = {
-                DetailHeader(
-                    target = detailTargetOf(
-                        kind = target,
-                        app = displayApp.copy(isFrozen = isFrozen),
-                        isUninstalled = isUninstalled,
-                        latestVersion = entries.firstOrNull()?.version,
-                        onAction = { perform(it) },
-                        onBackup = { showBackupOptions = true },
-                        subtitle = if (target.isFixed) {
-                            target.countText(systemCounts)
-                        } else {
-                            null
-                        }
-                    ),
-                    isBusy = isBusy
-                )
+                Column {
+                    DetailHeader(
+                        target = detailTargetOf(
+                            kind = target,
+                            app = displayApp.copy(isFrozen = isFrozen),
+                            isUninstalled = isUninstalled,
+                            latestVersion = entries.firstOrNull()?.version,
+                            onAction = { perform(it) },
+                            onBackup = { showBackupOptions = true },
+                            subtitle = if (target.isFixed) {
+                                target.countText(systemCounts)
+                            } else {
+                                null
+                            }
+                        ),
+                        isBusy = isBusy
+                    )
+                    // 标签只对应用有意义；列表行刻意不显示，这里是唯一能看到它的地方
+                    if (target.isApp) {
+                        TagRow(
+                            tags = tagMap[displayApp.packageName].orEmpty().sortedWith(TagOrder),
+                            onClick = { showTagEditor = true }
+                        )
+                    }
+                }
             }
         ) { index, entry, shape ->
             BackupEntryRow(
@@ -851,6 +874,21 @@ fun AppBackupScreen(
                 onRemoveDir?.invoke()
             }
         ) { Text("「${displayApp.packageName}」将不再作为备份目标。") }
+    }
+
+    if (showTagEditor) {
+        val usage = remember(tagMap) { viewModel.tagUsage() }
+        EditTagsDialog(
+            packages = listOf(displayApp.packageName),
+            tagMap = tagMap,
+            allTags = viewModel.allTags(),
+            usage = usage,
+            onConfirm = { tags ->
+                viewModel.setTags(listOf(displayApp.packageName), tags)
+                showTagEditor = false
+            },
+            onDismiss = { showTagEditor = false }
+        )
     }
 
     if (confirmBlock) {
@@ -1151,5 +1189,41 @@ private fun openAppSettings(context: Context, app: AppInfo) {
         .onFailure {
             AppLog.toastOnMain("打开系统设置失败")
         }
+}
+
+/**
+ * 详情页头部的「标签」一行。
+ *
+ * 只读展示，点整行进编辑弹窗 —— 单个应用改标签不该绕去批量页多选。
+ * 放得下就一行，放不下换行；不做横滑，横滑会让人漏看后面的标签。
+ * 没有标签时显示「添加标签」而不是留空，否则这一行看起来像坏掉了。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TagRow(tags: List<String>, onClick: () -> Unit) {
+    FlowRow(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(
+                start = PageContentHorizontalPadding,
+                end = PageContentHorizontalPadding,
+                top = 2.dp,
+                bottom = 10.dp
+            ),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (tags.isEmpty()) {
+            Text(
+                text = "添加标签",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.outline,
+                modifier = Modifier.padding(vertical = 6.dp)
+            )
+        } else {
+            tags.forEach { tag -> TagChip(text = tag) }
+        }
+    }
 }
 

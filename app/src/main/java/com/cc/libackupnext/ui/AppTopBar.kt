@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Deselect
@@ -87,6 +88,12 @@ fun AppTopBar(
     sortMenuExtra: SortMenuExtra = SortMenuExtra.SYSTEM_APPS,
     /** 是否显示四种排序方式：文件夹页只有「倒序」，不需要这些只针对应用的排序。 */
     showSortTypes: Boolean = true,
+    /** 非空时顶栏多一颗「按标签筛选」按钮（排在排序按钮右边）；应用页和应用批量页传。 */
+    onFilterByTag: (() -> Unit)? = null,
+    /**
+     * 连续模式：「按标签筛选」按钮的权重，含义同 [searchWeight]。
+     */
+    filterWeight: (() -> Float)? = null,
     /** 帮助按钮 */
     showMiddleButton: Boolean = showSortMenu,
     /** 搜索框占位文案，子页面可以改成「搜索备注」。 */
@@ -176,6 +183,13 @@ fun AppTopBar(
         viewModel.searchQuery.collectAsState().value
     } else {
         ""
+    }
+
+    // 当前有没有在按标签筛选：有的话把图标染成主色 —— 列表变短了，总得有个地方说明原因
+    val tagFilterActive = if (viewModel != null) {
+        viewModel.tagFilter.collectAsState().value.isNotEmpty()
+    } else {
+        false
     }
 
     // 传了 searchOpen 就用外部的状态（例如应用信息页自己管搜索）
@@ -271,6 +285,20 @@ fun AppTopBar(
     val morePendingAnimated by rememberEraseProgress(visible = onRetryPending != null)
     val moreErase = maxOf(moreWeight?.invoke() ?: moreAnimated, morePendingAnimated)
 
+    /** 更多按钮实际可见的比例：页签权重 × 搜索栏开合（搜索弹出时在槽内擦除）。 */
+    val moreVisibility = moreErase * searchOpenErase
+
+    // 按标签筛选：只有应用类页面有，排在排序按钮右边。切到别的主页面时和用户 / 排序 /
+    // 更多按钮走同一套擦除 —— 连续模式跟手权重，非连续模式按 onFilterByTag 是否为空定时收。
+    // 搜索时不参与 searchOpenErase：搜索词和标签可以叠加收窄。
+    val filterAnimated by rememberEraseProgress(visible = onFilterByTag != null)
+    val filterErase = filterWeight?.invoke() ?: filterAnimated
+    // 收的过程中按钮还得留着被擦掉，等权重真的归零才移除
+    val showFilterButton = onFilterByTag != null || filterErase > 0f
+
+    /** 标签按钮自己那一格的宽度，擦除到哪就收到哪（和用户按钮一样，不需要宽度公式插一脚）。 */
+    val filterSlot = IconSlotWidth * filterErase
+
     // 中间按钮的位置动画 & 复合容器宽度动画
     val middleButtonEndPadding by rememberMiddleButtonEndPadding(isSearching)
     // 搜索态更多按钮被推走，只剩中间按钮；中间按钮本身也可能被擦除（设置 / 系统页
@@ -283,13 +311,16 @@ fun AppTopBar(
         middleVisible,
         moreVisible = if (hasMoreMenu) 1f else 0f
     )
-    val actionGroupWidth = if (middleWeightValue != null) {
+    // 标签按钮在组内（子项都按 CenterEnd 锚定），所以容器宽度必须跟着它擦除一起收，
+    // 否则擦除途中排序 / 用户按钮会往左溢出容器被裁掉。它和搜索栏开合无关，
+    // 把这一格加在两种模式的结果上 —— 共用的宽度公式不用为此多一个参数。
+    val actionGroupWidth = (if (middleWeightValue != null) {
         // 连续模式逐帧跟手；搜索栏开合这一段跟着 middleButtonEndPadding 走，
         // 用户按钮（贴着容器左边缘）和排序按钮一起右移一个图标位
         actionGroupWidthContinuous(middleVisible, moreErase, middleButtonEndPadding)
     } else {
         actionGroupWidthAnimated
-    }
+    }) + filterSlot
 
     val menuColor = MaterialTheme.colorScheme.surfaceContainerHigh
 
@@ -518,7 +549,7 @@ fun AppTopBar(
                 }
             }
 
-            // ===== 中间按钮 + 更多按钮复合区域 =====
+                // ===== 排序 / 按标签筛选 / 更多 复合区域 =====
             Box(
                 modifier = Modifier
                     .width(actionGroupWidth)
@@ -536,7 +567,7 @@ fun AppTopBar(
                         // 两处权重相乘：任一为 0 就收起。
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .eraseToRight(moreErase * searchOpenErase, fade = true, fly = false)
+                            .eraseToRight(moreVisibility, fade = true, fly = false)
                     ) {
                         // 有未完成批次时呼吸闪红，没完成时保持原本图标色
                         val pulse = rememberPendingRetryPulse(onRetryPending != null)
@@ -576,12 +607,42 @@ fun AppTopBar(
                     }
                 }
 
+                // 按标签筛选
+                if (showFilterButton) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = IconSlotWidth * moreVisibility)
+                            .eraseToRight(
+                                filterErase,
+                                fade = filterWeight != null,
+                                fly = filterWeight == null
+                            )
+                    ) {
+                        IconButton(
+                            onClick = { onFilterByTag?.invoke() },
+                            modifier = Modifier.requiredWidth(IconSlotWidth)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Label,
+                                contentDescription = "按标签筛选",
+                                tint = if (tagFilterActive) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    LocalContentColor.current
+                                }
+                            )
+                        }
+                    }
+                }
+
                 // 中间按钮：位置随搜索状态变化；设置页没有它，擦除收起而不是硬切
-                // 让位的间距跟着更多按钮一起收：更多按钮没了就不用给它留位置
+                // 让位的间距跟着更多按钮一起收：更多按钮没了就不用给它留位置；
+                // 标签按钮那格照常让 —— 它搜索时也在，排序永远停在它左边
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .padding(end = middleButtonEndPadding * moreErase)
+                        .padding(end = middleButtonEndPadding * moreErase + filterSlot)
                         .eraseToRight(
                             middleErase,
                             fade = middleWeight != null,
@@ -828,6 +889,7 @@ fun SortMenu(
                 }
             )
 
+            // 排序方式和应用级的开关之间留一道线
             HorizontalDivider(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 thickness = 1.dp,

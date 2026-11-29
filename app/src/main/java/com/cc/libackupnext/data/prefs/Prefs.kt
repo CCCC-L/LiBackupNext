@@ -192,6 +192,18 @@ interface BlocklistPrefs {
 }
 
 /**
+ * 标签：包名 -> 用户自己起的分类词，只按包名记。
+ */
+interface AppTagsPrefs {
+
+    /** 包名 -> 标签集合。没有标签的应用不在表里。 */
+    val tags: StateFlow<Map<String, Set<String>>>
+
+    /** 整体替换；空集合的包名会被丢掉，表里不留空行。 */
+    fun replace(tags: Map<String, Set<String>>)
+}
+
+/**
  * 未完成批次（跨应用重启保留）。
  *
  * 单独一个接口而不是塞进 [BackupPrefs]：它是**缓存**不是配置，
