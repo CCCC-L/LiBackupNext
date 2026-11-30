@@ -225,7 +225,9 @@ val buildRust = tasks.register<Exec>("buildRust") {
     inputs.dir(rustDir.dir("rustic_bridge/src"))
     inputs.file(rustDir.file("rustic_bridge/Cargo.toml"))
     inputs.dir(rustDir.dir("rclone_bridge/src"))
+    inputs.dir(rustDir.dir("vendor"))
     inputs.file(rustDir.file("rclone_bridge/Cargo.toml"))
+    inputs.file(rustDir.file("Cargo.lock"))
     outputs.dir(jniLibsDir)
 }
 

@@ -7,6 +7,17 @@ resolver = "2"
 [profile.release]
 lto = "fat"
 strip = "symbols"
-opt-level = "s"
+opt-level = 3
 codegen-units = 1
 panic = "abort"
+
+# pariter vendor 的唯一原因：把 readahead 的默认缓冲从 0 改成 256。
+#
+# 上游默认 0 是「握手通道」，rustic 的打包链上挂了四个，整条流水线被锁成逐项传递
+# （真机 profiler：off-cpu 87% 停在 futex、内核态占 34%、8 个压缩 worker 只有 3 路在跑）。
+# 实测同一台机器、空仓库全量备份微信：默认 27.0s，改 256 后 20.3s。
+#
+# 只有 6 个源文件、API 稳定，维护成本远低于 fork rustic_core。
+# 升级 pariter 时只需把这 2 处 `unwrap_or(...)` 改成 256 并重测。
+[patch.crates-io]
+pariter = { path = "vendor/pariter" }
