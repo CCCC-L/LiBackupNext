@@ -15,7 +15,7 @@ import java.nio.ByteBuffer
 /** 一块共享内存通道。 */
 internal class NativeChannel(val name: String, val size: Int)
 
-/** 请求 / 响应区 512KB + 进度区 64KB：快照列表要一次塞进响应里。 */
+/** 请求 / 响应区：快照列表要一次塞进 512KB 的响应里，总量留了点余量。 */
 internal const val RUSTIC_BUFFER_SIZE = 576 * 1024
 
 internal const val RUSTIC_SHARED_MEMORY_NAME = "libackup-rustic"
@@ -26,19 +26,14 @@ internal val RUSTIC_CHANNEL = NativeChannel(RUSTIC_SHARED_MEMORY_NAME, RUSTIC_BU
 /**
  * rclone 的通道。
  *
- * 只用请求 / 响应区，进度区空着。容量和 rustic 一致 —— native 侧可能对缓冲区大小
- * 有假设，这里不图省那 64KB。
+ * 只用请求 / 响应区。容量和 rustic 一致 —— native 侧对缓冲区大小有下限假设，
+ * 这里不图省那 64KB。
  */
 internal val RCLONE_CHANNEL = NativeChannel("libackup-rclone", RUSTIC_BUFFER_SIZE)
 
-// ==================== 进度区（只有 rustic 用） ====================
-// 布局：4 字节计数器 + N 个 256 字节的槽位；Rust 侧每产生一条进度就写一格并自增。
-
-internal const val PROGRESS_OFFSET = 512 * 1024
-internal const val PROGRESS_COUNTER_SIZE = 4
-internal const val PROGRESS_SLOT_SIZE = 256
-internal const val PROGRESS_SLOT_COUNT =
-    (64 * 1024 - PROGRESS_COUNTER_SIZE) / PROGRESS_SLOT_SIZE
+// 进度区已经不在这块共享内存里了：主进程单独建一块只放 stage 槽的内存
+// （布局见 service/progress/ProgressSlotReader），随 AIDL 传给 :root。
+// 这里只剩请求 / 响应区。
 
 /**
  * 把一段 JSON 写进 [buffer] 的 [offset] 处。

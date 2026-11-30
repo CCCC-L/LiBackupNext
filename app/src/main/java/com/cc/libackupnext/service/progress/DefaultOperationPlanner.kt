@@ -61,8 +61,24 @@ object DefaultOperationPlanner : OperationPlanner {
             when {
                 step.kind.key != progress.stage -> step
 
-                // 字节进度帧只带 total / current：files / reason 在帧里是默认值，
-                // 直接 copy 会把步骤已有的说明清掉
+                // 已经落地的步骤不能被一条迟到的 running 拽回「进行中」：
+                // 帧是 oneway 的，冻结 / 解冻之间会乱序，回退还会把 files / reason 一起抹掉
+                step.status != BackupStepStatus.WAITING &&
+                        step.status != BackupStepStatus.RUNNING &&
+                        statusOf(progress.state, step.status) == BackupStepStatus.RUNNING -> step
+
+                // 进度通道的槽内容：这一条就是该步骤的完整状态，整体替换
+                progress.full -> step.copy(
+                    status = statusOf(progress.state, step.status),
+                    files = progress.files,
+                    errors = progress.errors,
+                    reason = progress.reason,
+                    total = progress.total,
+                    current = progress.current
+                )
+
+                // 主进程自己合成的字节进度帧只带 total / current：files / reason
+                // 在帧里是默认值，直接 copy 会把步骤已有的说明清掉
                 progress.state == BackupProgress.STATE_PROGRESS -> step.copy(
                     total = progress.total,
                     current = progress.current

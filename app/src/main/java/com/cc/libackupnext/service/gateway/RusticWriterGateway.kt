@@ -24,11 +24,11 @@ import com.cc.libackupnext.data.json.UpdateDescriptionRequest
 import com.cc.libackupnext.data.kind
 import com.cc.libackupnext.data.prefs.BackupPrefs
 import com.cc.libackupnext.data.prefs.RepoPrefs
-import com.cc.libackupnext.service.IBackupProgressCallback
 import com.cc.libackupnext.service.gateway.RusticSession.Companion.EMPTY_REQUEST
 import com.cc.libackupnext.service.gateway.RusticSession.Companion.TAG
 import com.cc.libackupnext.service.json.parseJson
 import com.cc.libackupnext.service.json.toJsonText
+import com.cc.libackupnext.service.progress.ProgressChannel
 import com.cc.libackupnext.service.rclone.RcloneClient
 import com.cc.libackupnext.util.AppLog
 import com.topjohnwu.superuser.Shell
@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.withContext
 
 /**
@@ -86,23 +87,6 @@ internal class RusticWriterGateway(
         }
     }
 
-    /** 进度回调：记下当前步骤，再把帧交给调用方。[onTransportFailure] 用来停掉上传量轮询。 */
-    private fun progressCallback(
-        onProgress: (BackupProgress) -> Unit,
-        onTransportFailure: () -> Unit = {}
-    ) =
-        object : IBackupProgressCallback.Stub() {
-            override fun onProgress(progress: String) {
-                runCatching {
-                    val parsed = progress.parseJson<BackupProgress>()
-                    if (parsed.stage.isNotBlank()) transferStage = parsed.stage
-                    if (parsed.state == BackupProgress.STATE_PROGRESS) transferStarted = true
-                    if (parsed.state == BackupProgress.STATE_INTERRUPTED) onTransportFailure()
-                    onProgress(parsed)
-                }
-            }
-        }
-
     override suspend fun write(
         request: BackupRequest,
         overrides: Map<String, SnapshotOverride>,
@@ -115,12 +99,21 @@ internal class RusticWriterGateway(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val op = AppLog.startOperation("backup", request.packageName)
         val startedAt = System.currentTimeMillis()
-        // 传输帧和 rustic 的字节帧走同一条回调，读端按 state 区分
+        // 传输帧（主进程自己合成的上传量）和槽帧走同一条回调，读端按 state / full 区分
         val transferMonitor = startTransferMonitor(onProgress)
+        val channel = ProgressChannel.open()
+        val stopped = AtomicBoolean(false)
+        val deliver: (BackupProgress) -> Unit = { parsed ->
+            if (parsed.stage.isNotBlank()) transferStage = parsed.stage
+            if (parsed.full) transferStarted = true
+            // 中断帧一到就停掉上传量轮询：条和「已上传」都停在那一刻
+            if (parsed.state == BackupProgress.STATE_INTERRUPTED && stopped.compareAndSet(false, true)) {
+                transferMonitor?.cancel()
+            }
+            onProgress(parsed)
+        }
+        val pump = channel?.let { ch -> launch { ch.pump(deliver) } }
         try {
-            // 断连一判出来就停掉上传量轮询，条和「已上传」都停在那一刻
-            val callback = progressCallback(onProgress) { transferMonitor?.cancel() }
-
             // 目录 / 系统数据都没有图标，跳过这一步（系统数据也就不用去仓库里查了）
             val isDir = request.packageName.startsWith('/')
             val isFixed = request.packageName in BackupTarget.fixedIds
@@ -160,7 +153,7 @@ internal class RusticWriterGateway(
             )
 
             val reply = session.remote.call {
-                session.service().backup(payload.toJsonText(), callback)
+                session.service().backup(payload.toJsonText(), channel?.shared)
             }
             parseRusticReply(reply)?.let { failure ->
                 AppLog.finishOperation(
@@ -205,6 +198,12 @@ internal class RusticWriterGateway(
             AppLog.finishOperation(op, "backup", request.packageName, startedAt, "failed: ${t.message}")
             Result.failure(session.remote.failure(t))
         } finally {
+            pump?.cancel()
+            // 收尾**全量**补读一次：不看「变没变」，把每一格的最终状态都重放一遍。
+            // 这一步是幂等的，能兜住中途任何一次漏送（轮询没赶上 / 某次回调出错），
+            // 保证「操作结束时该有的步骤一个都不少」。
+            runCatching { channel?.drainAll(deliver) }
+            channel?.close()
             transferMonitor?.cancel()
         }
     }
@@ -266,6 +265,17 @@ internal class RusticWriterGateway(
         val startedAt = System.currentTimeMillis()
         // 远程恢复同样会「卡」：restore 的字节进度是文件粒度，实时下载量只能靠传输帧
         val transferMonitor = startTransferMonitor(onProgress)
+        val channel = ProgressChannel.open()
+        val stopped = AtomicBoolean(false)
+        val deliver: (BackupProgress) -> Unit = { parsed ->
+            if (parsed.stage.isNotBlank()) transferStage = parsed.stage
+            if (parsed.full) transferStarted = true
+            if (parsed.state == BackupProgress.STATE_INTERRUPTED && stopped.compareAndSet(false, true)) {
+                transferMonitor?.cancel()
+            }
+            onProgress(parsed)
+        }
+        val pump = channel?.let { ch -> launch { ch.pump(deliver) } }
         try {
             val request = RestoreSnapshotsRequest(
                 op = op,
@@ -278,11 +288,9 @@ internal class RusticWriterGateway(
                     }
                 }
             )
-            val callback = progressCallback(onProgress) { transferMonitor?.cancel() }
-
             val failure = parseRusticReply(
                 session.remote.call {
-                    session.service().restoreSnapshots(request.toJsonText(), callback)
+                    session.service().restoreSnapshots(request.toJsonText(), channel?.shared)
                 }
             )
             if (failure != null) {
@@ -302,6 +310,10 @@ internal class RusticWriterGateway(
             AppLog.finishOperation(op, "restore", app.packageName, startedAt, "failed: ${t.message}")
             Result.failure(session.remote.failure(t))
         } finally {
+            pump?.cancel()
+            // 同备份：收尾全量补读，恢复也一样不允许少一行
+            runCatching { channel?.drainAll(deliver) }
+            channel?.close()
             transferMonitor?.cancel()
         }
     }

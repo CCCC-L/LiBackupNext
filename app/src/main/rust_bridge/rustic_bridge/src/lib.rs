@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,10 @@ use std::ffi::c_void;
 use std::io::Write;
 use std::panic;
 use std::sync::OnceLock;
+
+/// 进度槽协议：每个 stage 一格、只存当前状态。
+/// 单独一个模块，是为了能脱离 Android 用 `cargo test` 验证 seqlock 的可见性。
+pub mod progress_slots;
 
 // ==================== native 崩溃留痕 ====================
 
@@ -150,13 +154,8 @@ pub extern "system" fn JNI_OnLoad(_vm: *mut c_void, _reserved: *mut c_void) -> j
 /// 备份几次就会超，超了会被静默截断、客户端解析必然失败。
 const RESPONSE_AREA: usize = 512 * 1024;
 
-/// 进度区起始偏移：留够响应空间，进度环形缓冲放在后面。
-const PROGRESS_OFFSET: usize = RESPONSE_AREA;
-
-/// 进度区开头 4 字节是事件计数，后面是一圈固定大小的槽位。
-const PROGRESS_COUNTER_SIZE: usize = 4;
-const PROGRESS_SLOT_SIZE: usize = 256;
-const PROGRESS_SLOT_COUNT: usize = (64 * 1024 - PROGRESS_COUNTER_SIZE) / PROGRESS_SLOT_SIZE;
+// 进度不再写在这块共享内存里：主进程单独建一块只放 stage 槽的内存，
+// 通过 nativeSetProgress 交进来（布局见 progress_slots）。这里只剩请求 / 响应。
 
 #[derive(Deserialize)]
 struct BackupRequest {
@@ -2396,13 +2395,10 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
             }
         };
 
-        // 恢复的字节进度走和备份同一套环形缓冲（这块共享内存本来就有进度区），
-        // root 侧的 Kotlin 用 RusticProgressPoller 读
+        // 进度端由 root 侧 Kotlin 在整笔恢复开始前安装（nativeSetProgress），
+        // 恢复的步骤状态也由它编排（权限 / 系统数据不是 rustic 干的）
         set_current_stage("");
-        set_active_progress(Arc::new(ProgressCtx::new(ptr, capacity)));
-
         let result = restore_snapshots(&request);
-        clear_active_progress();
 
         match result {
             Ok(()) => {
@@ -2924,6 +2920,91 @@ fn collect_extras(
     Ok(())
 }
 
+// ==================== 进度区 ====================
+
+/// `RusticServer.nativeSetProgress(buffer: ByteBuffer): Int`
+///
+/// root 侧在整笔操作开始前调用：把这笔操作要写的进度区（主进程创建、随 AIDL 传进来）
+/// 安装成全局进度端。布局见 [`progress_slots`]。
+///
+/// 返回 0 成功，1 区域太小，2 共享内存不可用。**失败不是错误**：调用方应该按
+/// 「这次没有实时进度」继续跑，绝不能让备份因为进度通道失败而失败。
+#[no_mangle]
+pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeSetProgress<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    buffer: JByteBuffer<'local>,
+    stages: JString<'local>,
+) -> jint {
+    let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
+        let stages: String = env.get_string(&stages)?.into();
+        let ptr = env.get_direct_buffer_address(&buffer)?;
+        let capacity = env.get_direct_buffer_capacity(&buffer)?;
+
+        if ptr.is_null() || capacity < progress_slots::REGION_SIZE {
+            return Ok(1);
+        }
+
+        let stages: Vec<&str> = stages.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        clear_active_progress();
+        set_current_stage("");
+        // SAFETY: 这块内存由主进程创建、随 AIDL 传进来，本进程映射期间一直有效；
+        // 生命周期由 root 侧 Kotlin 的 nativeClearProgress 兜住。
+        set_active_progress(Arc::new(unsafe { ProgressCtx::new(ptr, &stages) }));
+        Ok(0)
+    });
+
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// `RusticServer.nativeClearProgress()`
+///
+/// 操作结束（含失败）后调用，把进度端摘掉：下次没安装时写入会被丢弃，
+/// 不会留着一个已经失效的指针。
+#[no_mangle]
+pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeClearProgress<'local>(
+    _env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+) -> jint {
+    // 必须真的把进度端摘掉：主进程随后会关掉这块共享内存，留着它 Rust 就可能
+    // 继续往一块已经 munmap 的内存里写（现场是 SIGSEGV，栈落在槽正文偏移上）。
+    clear_active_progress();
+    set_current_stage("");
+    0
+}
+
+/// `RusticServer.nativeEmitProgress(stage, state, reason): Int`
+///
+/// 恢复流程的步骤状态是 root 侧 Kotlin 编排的（权限、Wi-Fi、联系人这些不是 rustic 干的），
+/// 它手里没有进度区指针，只能借这里写进当前安装的那一格。
+#[no_mangle]
+pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeEmitProgress<'local>(
+    mut env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    stage: JString<'local>,
+    state: JString<'local>,
+    reason: JString<'local>,
+) -> jint {
+    let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
+        let stage: String = env.get_string(&stage)?.into();
+        let state: String = env.get_string(&state)?.into();
+        let reason: String = env.get_string(&reason)?.into();
+        clean_progress(|ctx| ctx.emit_state(&stage, &state, &reason));
+        Ok(0)
+    });
+
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// 在持有进度端的情况下做一件事；没安装就什么也不做。
+fn clean_progress(f: impl FnOnce(&ProgressCtx)) {
+    if let Ok(guard) = ACTIVE_PROGRESS.lock() {
+        if let Some(ctx) = guard.as_ref() {
+            f(ctx);
+        }
+    }
+}
+
 // ==================== 备份 ====================
 
 /// `RusticServer.nativeBackup(buffer: ByteBuffer): Int`
@@ -2939,7 +3020,7 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
         let ptr = env.get_direct_buffer_address(&buffer)?;
         let capacity = env.get_direct_buffer_capacity(&buffer)?;
 
-        if ptr.is_null() || capacity <= PROGRESS_OFFSET + 8 {
+        if ptr.is_null() || capacity <= 4 {
             return Ok(2);
         }
 
@@ -2960,24 +3041,20 @@ fn handle_backup(ptr: *mut u8, capacity: usize) -> jint {
         }
     };
 
-    let progress = Arc::new(ProgressCtx::new(ptr, capacity));
+    let progress = active_or_detached_progress();
 
-    // 让 rustic 内部的字节进度（ProgressBars）能写到这块 buffer 上。
-    // 必须在 backup_repo 之前挂、之后摘：缓存的 Repository 如果拿着上一次调用
-    // 留下的旧地址，emit 会因为全局槽为空而静默跳过，不会写野指针。
+    // 进度端不在这里安装 / 清理：root 侧 Kotlin 在整笔操作前调 nativeSetProgress，
+    // 结束时调 nativeClearProgress（恢复流程的步骤状态是 Kotlin 编排的，
+    // 也要用同一个进度端）。没安装就是「这次没有实时进度」，备份照跑。
     set_current_stage("");
-    set_active_progress(progress.clone());
-    let result = backup_repo(&request, progress.clone());
-    clear_active_progress();
+    let result = backup_repo(&request, progress);
 
     match result {
         Ok(()) => {
-            progress.finish();
             write_response(ptr, capacity, &BridgeResponse::ok());
             0
         }
         Err(message) => {
-            progress.finish();
             write_response(ptr, capacity, &BridgeResponse::err(message));
             1
         }
@@ -3108,116 +3185,82 @@ fn backup_items(
 
 // ==================== 进度 ====================
 
+/// 一次操作的进度端：所有写入都落到共享内存里按 stage 分的槽（见 [`progress_slots`]）。
+///
+/// 写的不是「一条条事件」，而是**每个 stage 的完整状态**：读端（主进程）拿到的
+/// 永远是当前真相，丢一次读没有代价，也不需要游标 / 重发 / ack。
+/// 两种写入源（步骤状态、rustic 的字节进度）先合并到内存里的状态表，再整格覆盖。
 struct ProgressCtx {
-    ptr: *mut u8,
-    capacity: usize,
-    counter: AtomicU32,
-    write_lock: Mutex<()>,
-}
-
-// 指针只在 JNI 调用期间有效，且所有写入都加了锁
-unsafe impl Send for ProgressCtx {}
-unsafe impl Sync for ProgressCtx {}
-
-impl fmt::Debug for ProgressCtx {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ProgressCtx").finish()
-    }
+    board: Option<progress_slots::SlotBoard>,
 }
 
 impl ProgressCtx {
-    fn new(ptr: *mut u8, capacity: usize) -> Self {
+    /// 没安装进度区时的空实现：写入全部丢弃，备份 / 恢复照常跑。
+    /// 进度是附加信息，任何情况下都不该让它变成操作失败的理由。
+    fn detached() -> Self {
+        Self { board: None }
+    }
+
+    /// # Safety
+    ///
+    /// `ptr` 必须指向一块至少 [`progress_slots::REGION_SIZE`] 字节、8 字节对齐、
+    /// 且在整个操作期间不被释放或移动的共享内存。
+    ///
+    /// `stages` 是 Kotlin 侧 `SnapshotKind` 的全部 key（顺序不重要，只要唯一）：
+    /// 类型清单只有一份，这里不复制 —— 以后加新的备份类型不用改 Rust。
+    unsafe fn new(ptr: *mut u8, stages: &[&str]) -> Self {
         Self {
-            ptr,
-            capacity,
-            counter: AtomicU32::new(0),
-            write_lock: Mutex::new(()),
+            board: Some(progress_slots::SlotBoard::new(ptr, stages)),
         }
     }
 
-    /// 写入一条状态：`{"stage":"apk","state":"done","files":12,"errors":3,"reason":"..."}`
+    /// 写一个步骤状态（`running` / `done` / `skipped` / `failed` / `interrupted`）。
     ///
-    /// `errors` 是这次快照里**读不出来的源文件个数**（0 就不写这个字段）。
-    fn emit(&self, stage: &str, state: &str) {
-        // 记下当前步骤：字节进度帧只带 total / current，步骤名要在这里补，
-        // 否则读端拿到一堆字节数却不知道该挂到哪一步上
+    /// `reason` 只有跳过 / 失败 / 中断才有意义，其余传空串。
+    fn emit_state(&self, stage: &str, state: &str, reason: &str) {
+        // 记下当前步骤：rustic 的字节进度回调只给一个 "backing up..." 前缀，
+        // 没有步骤信息，靠这里补上
         if state == "running" && !stage.is_empty() {
             set_current_stage(stage);
         }
-        self.write_event(stage, state, None, None, None);
+        if let Some(board) = &self.board {
+            board.set_state(stage, state, None, 0, (!reason.is_empty()).then_some(reason));
+        }
     }
 
-    /// 一个步骤备份完成：带上文件数和读取失败数。
+    fn emit(&self, stage: &str, state: &str) {
+        self.emit_state(stage, state, "");
+    }
+
+    /// 一个步骤备份完成：带上文件数和「读不出来的源文件数」。
+    ///
+    /// 后者不能丢：rustic 遇到读不出来的文件照样出快照、照样报成功，
+    /// 不把它显示出来，用户看到的就是「备份成功，实际少了一部分数据」。
     fn emit_done(&self, stage: &str, files: Option<u64>, errors: u64) {
-        self.write_event(stage, "done", files, (errors > 0).then_some(errors), None);
+        if let Some(board) = &self.board {
+            board.set_state(stage, "done", files, errors, None);
+        }
     }
 
     fn emit_skipped(&self, stage: &str, reason: &str) {
-        self.write_event(stage, "skipped", None, None, Some(reason));
+        if let Some(board) = &self.board {
+            board.set_state(stage, "skipped", None, 0, Some(reason));
+        }
     }
 
-    /// 传输层错误：后端已经判出「连不上」，立刻写一条帧让主进程停掉进度。
+    /// 传输层错误：后端已经判出「连不上」，立刻落到槽里，主进程下一轮读就能停掉进度。
     /// `reason` 是 `FailureReason.wire`，文案由主进程查表，不在这里拼中文。
-    /// 和字节帧走同一个环形缓冲，读端 60ms 内就能拿到。
     fn emit_interrupted(&self, stage: &str, reason: &str) {
-        self.write_event(stage, "interrupted", None, None, Some(reason));
-    }
-
-    fn write_event(
-        &self,
-        stage: &str,
-        state: &str,
-        files: Option<u64>,
-        errors: Option<u64>,
-        reason: Option<&str>,
-    ) {
-        let mut json = format!(
-            r#"{{"stage":"{}","state":"{}""#,
-            escape_json(stage),
-            state
-        );
-        if let Some(files) = files {
-            json.push_str(&format!(r#","files":{files}"#));
-        }
-        if let Some(errors) = errors {
-            json.push_str(&format!(r#","errors":{errors}"#));
-        }
-        if let Some(reason) = reason {
-            json.push_str(&format!(r#","reason":"{}""#, escape_json(reason)));
-        }
-        json.push('}');
-        self.write_raw(&json);
-    }
-
-    /// 字节进度：`{"stage":"data","state":"progress","total":…,"current":…}`。
-    ///
-    /// 和步骤事件走同一个环形缓冲，读端按 `state` 区分。
-    fn write_progress(&self, stage: &str, total: u64, current: u64) {
-        let json = format!(
-            r#"{{"stage":"{}","state":"progress","total":{total},"current":{current}}}"#,
-            escape_json(stage)
-        );
-        self.write_raw(&json);
-    }
-
-    /// 往环形缓冲写一格并推进计数。所有事件共用这一条路径。
-    fn write_raw(&self, json: &str) {
-        let _guard = self.write_lock.lock();
-        let index = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let slot = ((index - 1) as usize) % PROGRESS_SLOT_COUNT;
-        let offset = PROGRESS_OFFSET + PROGRESS_COUNTER_SIZE + slot * PROGRESS_SLOT_SIZE;
-        write_frame_at(self.ptr, self.capacity, offset, json.as_bytes());
-
-        // 槽位写好之后再推进计数，读端不会读到半截数据
-        let counter_ptr = unsafe { self.ptr.add(PROGRESS_OFFSET) };
-        let header = index.to_be_bytes();
-        unsafe {
-            std::ptr::copy_nonoverlapping(header.as_ptr(), counter_ptr, 4);
+        if let Some(board) = &self.board {
+            board.set_state(stage, "interrupted", None, 0, Some(reason));
         }
     }
 
-    fn finish(&self) {
-        self.emit("", "finished");
+    /// 字节进度：只改这一格的 total / current，步骤状态保持不变。
+    fn set_progress(&self, stage: &str, total: u64, current: u64) {
+        if let Some(board) = &self.board {
+            board.set_progress(stage, total, current);
+        }
     }
 }
 
@@ -3257,6 +3300,17 @@ fn clear_active_progress() {
     if let Ok(mut guard) = ACTIVE_PROGRESS.lock() {
         *guard = None;
     }
+}
+
+/// 当前操作的进度端；没安装（或安装失败）时返回一个丢弃写入的空实现。
+///
+/// 进度是附加信息：拿不到它只能让界面没有实时进度，绝不能让备份失败。
+fn active_or_detached_progress() -> Arc<ProgressCtx> {
+    ACTIVE_PROGRESS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_else(|| Arc::new(ProgressCtx::detached()))
 }
 
 /// 写帧节流间隔：`inc` 每 1 MiB 调一次，7 GB 就是 7000 次；
@@ -3322,7 +3376,7 @@ impl BytesProgress {
         let Some(ctx) = guard.as_ref() else {
             return;
         };
-        ctx.write_progress(
+        ctx.set_progress(
             &current_stage(),
             self.total.load(Ordering::Relaxed),
             self.current.load(Ordering::Relaxed),
@@ -3552,13 +3606,31 @@ fn describe_error(error: &rustic_core::RusticError) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::{
-        backup_repo, clear_active_progress, describe_error, init_repo, read_frame_at, repo_layout,
-        set_active_progress, set_current_stage, set_repo, BackupItem, BackupRequest, BytesProgress,
-        ProgressCtx, Reason, PROGRESS_COUNTER_SIZE, PROGRESS_OFFSET, PROGRESS_SLOT_COUNT,
-        PROGRESS_SLOT_SIZE,
+        backup_repo, clear_active_progress, describe_error, init_repo, progress_slots,
+        read_frame_at, repo_layout, set_active_progress, set_current_stage, set_repo, BackupItem,
+        BackupRequest, BytesProgress, ProgressCtx, Reason,
     };
     use rustic_core::RusticProgress;
     use std::sync::{Arc, Mutex};
+
+    /// 8 字节对齐的槽区（真机上来自 mmap，页对齐）。
+    fn test_region() -> Vec<u64> {
+        vec![0u64; progress_slots::REGION_SIZE.div_ceil(8)]
+    }
+
+    /// 测试用的 stage 清单（真机上由 Kotlin 的 `SnapshotKind` 传进来）。
+    const TEST_STAGES: [&str; 15] = [
+        "apk", "obb", "user", "user_de", "data", "permissions", "ssaid", "icon", "dir", "wifi",
+        "contacts", "calls", "sms", "mms", "media",
+    ];
+
+    /// 读某一格里的 JSON，找不到就 panic。
+    fn slot_json(ptr: *const u8, stage: &str) -> serde_json::Value {
+        let slot = TEST_STAGES.iter().position(|s| *s == stage).expect("清单里没有这个 stage");
+        let (_, body) = unsafe { progress_slots::read_slot(ptr, slot) }.expect("这一格没写过");
+        let text = String::from_utf8(body).expect("正文不是 UTF-8");
+        serde_json::from_str(&text).expect("正文不是合法 JSON")
+    }
 
     /// Backtrace 是 Display 的最后一节，从源头截断，日志和 UI 都不再出现这一段。
     #[test]
@@ -3622,8 +3694,8 @@ mod tests {
             batch: None,
         };
 
-        let mut buffer = vec![0u8; 576 * 1024];
-        let progress = Arc::new(ProgressCtx::new(buffer.as_mut_ptr(), buffer.len()));
+        // 这条测的是快照本身，不关心进度：用空实现，省掉对齐问题
+        let progress = Arc::new(ProgressCtx::detached());
         backup_repo(&request, progress).expect("backup 应该成功");
 
         let snapshots = repo_dir.join("snapshots");
@@ -3669,10 +3741,9 @@ mod tests {
             batch: None,
         };
 
-        let mut buffer = vec![0u8; PROGRESS_OFFSET + 64 * 1024];
-        let capacity = buffer.len();
-        let ptr = buffer.as_mut_ptr();
-        let progress = Arc::new(ProgressCtx::new(ptr, capacity));
+        let mut mem = test_region();
+        let ptr = mem.as_mut_ptr() as *mut u8;
+        let progress = Arc::new(unsafe { ProgressCtx::new(ptr, &TEST_STAGES) });
 
         set_current_stage("");
         set_active_progress(progress.clone());
@@ -3680,28 +3751,12 @@ mod tests {
         clear_active_progress();
         result.expect("backup 应该成功");
 
-        // 字节帧和步骤帧穿插在同一圈槽位里，要全部扫一遍
-        let mut totals = Vec::new();
-        for slot in 0..PROGRESS_SLOT_COUNT {
-            let offset = PROGRESS_OFFSET + PROGRESS_COUNTER_SIZE + slot * PROGRESS_SLOT_SIZE;
-            let Ok(bytes) = read_frame_at(ptr, capacity, offset) else {
-                continue;
-            };
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            if value["state"] == "progress" && value["stage"] == "user" {
-                totals.push(value["total"].as_u64().unwrap_or(0));
-            }
-        }
-
-        assert!(!totals.is_empty(), "没有收到任何字节进度帧");
+        // 字节进度和步骤状态写在同一格里：收尾后这一格必须是「完成 + 有分母」
+        let value = slot_json(ptr, "user");
+        assert_eq!(value["state"], "done", "{value}");
         assert!(
-            totals.iter().any(|&total| total > 0),
-            "字节进度的总量一直是 0：{totals:?}"
+            value["total"].as_u64().unwrap_or(0) > 0,
+            "字节进度的总量一直是 0：{value}"
         );
 
         let _ = std::fs::remove_dir_all(&base);
@@ -3830,8 +3885,7 @@ mod tests {
             batch: None,
         };
 
-        let mut buffer = vec![0u8; 576 * 1024];
-        let progress = Arc::new(ProgressCtx::new(buffer.as_mut_ptr(), buffer.len()));
+        let progress = Arc::new(ProgressCtx::detached());
         backup_repo(&request, progress).expect("backup 应该成功");
 
         // 用仓库 API 读回快照，确认两个源目录的内容都进去了
@@ -3902,8 +3956,7 @@ mod tests {
             batch: None,
         };
 
-        let mut buffer = vec![0u8; 576 * 1024];
-        let progress = Arc::new(ProgressCtx::new(buffer.as_mut_ptr(), buffer.len()));
+        let progress = Arc::new(ProgressCtx::detached());
         backup_repo(&request, progress).expect("带 as_path 的备份应该成功");
 
         let ids: Vec<String> = std::fs::read_dir(repo_dir.join("snapshots"))
@@ -3965,8 +4018,7 @@ mod tests {
             batch: None,
         };
 
-        let mut buffer = vec![0u8; 576 * 1024];
-        let progress = Arc::new(ProgressCtx::new(buffer.as_mut_ptr(), buffer.len()));
+        let progress = Arc::new(ProgressCtx::detached());
         backup_repo(&request, progress).unwrap();
 
         let list = super::list_snapshots(&super::ListRequest {
@@ -4029,8 +4081,7 @@ mod tests {
             batch: None,
         };
 
-        let mut buffer = vec![0u8; 576 * 1024];
-        let progress = Arc::new(ProgressCtx::new(buffer.as_mut_ptr(), buffer.len()));
+        let progress = Arc::new(ProgressCtx::detached());
         backup_repo(&request, progress).unwrap();
 
         let ids: Vec<String> = super::list_snapshots(&super::ListRequest {
@@ -4110,8 +4161,7 @@ mod tests {
             batch: None,
         };
 
-        let mut buffer = vec![0u8; 576 * 1024];
-        let progress = Arc::new(ProgressCtx::new(buffer.as_mut_ptr(), buffer.len()));
+        let progress = Arc::new(ProgressCtx::detached());
         backup_repo(&request, progress).unwrap();
 
         let snap = super::list_snapshots(&super::ListRequest {
@@ -4189,11 +4239,7 @@ mod tests {
             batch: None,
         };
 
-        let mut backup_buffer = vec![0u8; PROGRESS_OFFSET + 64 * 1024];
-        let backup_progress = Arc::new(ProgressCtx::new(
-            backup_buffer.as_mut_ptr(),
-            backup_buffer.len(),
-        ));
+        let backup_progress = Arc::new(ProgressCtx::detached());
         backup_repo(&request, backup_progress).expect("backup 应该成功");
 
         let snap = super::list_snapshots(&super::ListRequest {
@@ -4204,11 +4250,10 @@ mod tests {
         .next()
         .unwrap();
 
-        let mut buffer = vec![0u8; PROGRESS_OFFSET + 64 * 1024];
-        let capacity = buffer.len();
-        let ptr = buffer.as_mut_ptr();
+        let mut mem = test_region();
+        let ptr = mem.as_mut_ptr() as *mut u8;
         set_current_stage("");
-        set_active_progress(Arc::new(ProgressCtx::new(ptr, capacity)));
+        set_active_progress(Arc::new(unsafe { ProgressCtx::new(ptr, &TEST_STAGES) }));
 
         let result = super::restore_snapshots(&super::RestoreRequest {
             items: vec![super::RestoreItem {
@@ -4221,29 +4266,13 @@ mod tests {
         clear_active_progress();
         result.expect("恢复应该成功");
 
-        let mut totals = Vec::new();
-        for slot in 0..PROGRESS_SLOT_COUNT {
-            let offset = PROGRESS_OFFSET + PROGRESS_COUNTER_SIZE + slot * PROGRESS_SLOT_SIZE;
-            let Ok(bytes) = read_frame_at(ptr, capacity, offset) else {
-                continue;
-            };
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
-            if value["state"] == "progress" && value["stage"] == "user" {
-                totals.push(value["total"].as_u64().unwrap_or(0));
-            }
-        }
-
-        assert!(!totals.is_empty(), "没有收到恢复的字节进度帧");
-        assert!(
-            totals.iter().any(|&total| total == 64 * 1024),
-            "总量应该等于文件大小：{totals:?}"
+        // 恢复的字节进度落在 user 这一格：分母必须等于文件大小
+        let value = slot_json(ptr, "user");
+        assert_eq!(
+            value["total"].as_u64().unwrap_or(0),
+            64 * 1024,
+            "恢复的分母应该等于文件大小：{value}"
         );
-
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4279,8 +4308,7 @@ mod tests {
             batch: None,
         };
 
-        let mut buffer = vec![0u8; 576 * 1024];
-        let progress = Arc::new(ProgressCtx::new(buffer.as_mut_ptr(), buffer.len()));
+        let progress = Arc::new(ProgressCtx::detached());
         backup_repo(&request, progress).unwrap();
 
         let snap = super::list_snapshots(&super::ListRequest {
@@ -4317,49 +4345,57 @@ mod tests {
         assert_eq!(bytes, json);
     }
 
-    /// 进度帧是**跨进程协议**：字段名必须和 Kotlin 侧 `BackupProgress` 对得上，
-    /// 否则「有几个文件没读到」这条信息会静默丢掉，界面又变回「备份成功」。
+    /// 清进度端必须真的清掉。
+    ///
+    /// 这里曾经写成 `clean_progress(|_| {})`（空操作）：主进程关掉共享内存后，
+    /// Rust 还挂着指向它的指针，再写就是 SIGSEGV（栈落在槽正文的偏移上）。
     #[test]
-    fn progress_frame_carries_error_count() {
-        let mut buffer = vec![0u8; PROGRESS_OFFSET + 64 * 1024];
-        let ptr = buffer.as_mut_ptr();
-        let capacity = buffer.len();
-        let progress = ProgressCtx::new(ptr, capacity);
+    fn clear_active_progress_really_clears() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        progress.emit_done("data", Some(12), 3);
-        let first = read_frame_at(ptr, capacity, PROGRESS_OFFSET + PROGRESS_COUNTER_SIZE)
-            .expect("读取进度帧失败");
-        let first = String::from_utf8(first).unwrap();
-        assert_eq!(
-            first,
-            r#"{"stage":"data","state":"done","files":12,"errors":3}"#
+        let mut mem = test_region();
+        let ptr = mem.as_mut_ptr() as *mut u8;
+        set_active_progress(Arc::new(unsafe { ProgressCtx::new(ptr, &TEST_STAGES) }));
+        assert!(
+            super::active_or_detached_progress().board.is_some(),
+            "装完应该有进度端"
         );
 
-        // 0 不写这个字段：没出错时帧和以前完全一样，老客户端也不受影响
-        progress.emit_done("apk", Some(1), 0);
-        let second = read_frame_at(
-            ptr,
-            capacity,
-            PROGRESS_OFFSET + PROGRESS_COUNTER_SIZE + PROGRESS_SLOT_SIZE,
-        )
-        .expect("读取进度帧失败");
-        let second = String::from_utf8(second).unwrap();
-        assert_eq!(second, r#"{"stage":"apk","state":"done","files":1}"#);
+        clear_active_progress();
+        assert!(
+            super::active_or_detached_progress().board.is_none(),
+            "清完必须没有进度端，否则主进程关掉内存后 Rust 会往死内存里写"
+        );
     }
 
-    /// 字节进度帧同样是跨进程协议：Kotlin 侧 `BackupProgress` 的 `total` / `current`
+    /// 槽内容是**跨进程协议**：字段名必须和 Kotlin 侧 `BackupProgress` 对得上，
+    /// 否则「有几个文件没读到」这条信息会静默丢掉，界面又变回「备份成功」。
+    #[test]
+    fn slot_carries_error_count() {
+        let mut mem = test_region();
+        let ptr = mem.as_mut_ptr() as *mut u8;
+        let progress = unsafe { ProgressCtx::new(ptr, &TEST_STAGES) };
+
+        progress.emit_done("data", Some(12), 3);
+        let value = slot_json(ptr, "data");
+        assert_eq!(value["stage"], "data");
+        assert_eq!(value["state"], "done");
+        assert_eq!(value["files"], 12);
+        assert_eq!(value["errors"], 3);
+    }
+
+    /// 字节进度也落在同一格里：Kotlin 侧 `BackupProgress` 的 `total` / `current`
     /// 必须和这里对得上，否则进度条永远停在不确定态。
     #[test]
-    fn bytes_progress_frame_carries_total_and_current() {
+    fn slot_carries_total_and_current() {
         // 进度端是全局的，和别的测试同时写会互相覆盖
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let mut buffer = vec![0u8; PROGRESS_OFFSET + 64 * 1024];
-        let capacity = buffer.len();
-        let ptr = buffer.as_mut_ptr();
+        let mut mem = test_region();
+        let ptr = mem.as_mut_ptr() as *mut u8;
 
         set_current_stage("data");
-        set_active_progress(Arc::new(ProgressCtx::new(ptr, capacity)));
+        set_active_progress(Arc::new(unsafe { ProgressCtx::new(ptr, &TEST_STAGES) }));
 
         let progress = BytesProgress::default();
         progress.set_length(1000);
@@ -4368,25 +4404,12 @@ mod tests {
         progress.finish();
         clear_active_progress();
 
-        // 别的测试可能同时在写这块缓冲，直接扫全部槽位找自己那条
-        let mut found = None;
-        for slot in 0..PROGRESS_SLOT_COUNT {
-            let offset = PROGRESS_OFFSET + PROGRESS_COUNTER_SIZE + slot * PROGRESS_SLOT_SIZE;
-            let Ok(bytes) = read_frame_at(ptr, capacity, offset) else {
-                continue;
-            };
-            let Ok(text) = String::from_utf8(bytes) else {
-                continue;
-            };
-            if text.contains(r#""state":"progress""#) && text.contains(r#""current":250"#) {
-                found = Some(text);
-                break;
-            }
-        }
-
-        let text = found.expect("没有找到字节进度帧");
-        assert!(text.contains(r#""stage":"data""#), "{text}");
-        assert!(text.contains(r#""current":250"#), "{text}");
+        let value = slot_json(ptr, "data");
+        assert_eq!(value["stage"], "data");
+        assert_eq!(value["total"], 1000);
+        assert_eq!(value["current"], 250);
+        // 只收到字节进度、还没有步骤帧时，状态按「跑着」算
+        assert_eq!(value["state"], "running");
     }
 
     /// 锁定 = `delete: never`：加锁后删除被拒、解锁后能删。顺带钉住
@@ -4427,8 +4450,7 @@ mod tests {
             batch: None,
         };
 
-        let mut buffer = vec![0u8; 576 * 1024];
-        let progress = Arc::new(ProgressCtx::new(buffer.as_mut_ptr(), buffer.len()));
+        let progress = Arc::new(ProgressCtx::detached());
         backup_repo(&request, progress).expect("backup 应该成功");
 
         let list = || {

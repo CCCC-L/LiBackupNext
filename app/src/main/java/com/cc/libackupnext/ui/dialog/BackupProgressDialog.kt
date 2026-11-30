@@ -162,6 +162,9 @@ fun BackupProgressDialog(
                         fontWeight = FontWeight.SemiBold
                     )
                 }
+                // 一行一行地出现：某一步第一次上报状态才显示，没轮到的先不占地方。
+                // 不存在「丢了就永远不出现」：进度是共享内存里的当前状态，读端随时读得到，
+                // 所以操作收尾时该有的步骤一定已经在列表里。
                 section.steps
                     .filter { it.status != BackupStepStatus.WAITING }
                     .forEach { step ->
@@ -180,7 +183,7 @@ fun BackupProgressDialog(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    }
+                }
             }
 
             // 完整错误放在滚动区末尾：rustic 的 Message / Caused by 可能很长，

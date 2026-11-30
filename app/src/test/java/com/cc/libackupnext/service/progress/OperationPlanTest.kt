@@ -49,6 +49,32 @@ class OperationPlanTest {
         assertTrue(steps.all { it.status == BackupStepStatus.WAITING })
     }
 
+    /**
+     * 全选（apk + user + data）必须七步齐全。
+     *
+     * 少一行就等于告诉用户「这一步没备份」——曾经因为步骤表被截断，SSAID 和 data 两行
+     * 从来没出现过，而实际上两样都备份成功了。
+     */
+    @Test
+    fun `全选备份时展开成七步，SSAID 排在 data 之前`() {
+        val steps = DefaultOperationPlanner.backupSteps(
+            setOf(BackupGroup.APK, BackupGroup.USER, BackupGroup.DATA)
+        )
+
+        assertEquals(
+            listOf(
+                SnapshotKind.APK,
+                SnapshotKind.OBB,
+                SnapshotKind.PERMISSIONS,
+                SnapshotKind.USER,
+                SnapshotKind.USER_DE,
+                SnapshotKind.SSAID,
+                SnapshotKind.DATA
+            ),
+            steps.map { it.kind }
+        )
+    }
+
     @Test
     fun `系统数据排在应用内容之后`() {
         val steps = DefaultOperationPlanner.backupSteps(
@@ -118,6 +144,28 @@ class OperationPlanTest {
     }
 
     /**
+     * 已经落地的步骤不能被迟到的 running 拽回「进行中」。
+     *
+     * 解冻后积压的 oneway 帧可能晚于收口动作到达：那一步已经写了「完成」，
+     * 再被一条 running 覆盖就会永久停在转圈上，而且 files / reason 也一起没了。
+     */
+    @Test
+    fun `迟到的 running 帧不能把已完成的步骤拽回进行中`() {
+        val steps = DefaultOperationPlanner.backupSteps(setOf(BackupGroup.APK))
+        val done = DefaultOperationPlanner.applyProgress(
+            steps,
+            BackupProgress(stage = "apk", state = "done", files = 9, reason = "说明")
+        )
+
+        val late = DefaultOperationPlanner.applyProgress(done, progress("apk", "running"))
+
+        val apk = late.first { it.kind == SnapshotKind.APK }
+        assertEquals(BackupStepStatus.DONE, apk.status)
+        assertEquals(9L, apk.files)
+        assertEquals("说明", apk.reason)
+    }
+
+    /**
      * 传输帧只带过网字节和速度：不改步骤状态，也不能碰 total / current（源字节），否则百分比乱跳。
      */
     @Test
@@ -165,8 +213,55 @@ class OperationPlanTest {
         )
     }
 
-    // ==================== 恢复前置判断 ====================
+    /**
+     * 进度通道的一条消息 = 该步骤的**完整状态**（槽内容），必须整体替换。
+     *
+     * 这一条取代了以前的「成功收口」：收口是猜，槽是真值。
+     */
+    @Test
+    fun `完整状态帧整体替换步骤，包括字节进度`() {
+        var steps = DefaultOperationPlanner.backupSteps(setOf(BackupGroup.APK, BackupGroup.DATA))
+        steps = DefaultOperationPlanner.applyProgress(
+            steps,
+            BackupProgress(
+                stage = SnapshotKind.DATA.key,
+                state = "running",
+                files = 5,
+                reason = "说明",
+                total = 1000,
+                current = 400,
+                full = true
+            )
+        )
 
+        val data = steps.first { it.kind == SnapshotKind.DATA }
+        assertEquals(BackupStepStatus.RUNNING, data.status)
+        assertEquals(5L, data.files)
+        assertEquals("说明", data.reason)
+        assertEquals(1000L, data.total)
+        assertEquals(400L, data.current)
+
+        // 下一条是「完成」：状态和文件数都要跟着变，字节进度保留（槽里本来就带着）
+        val done = DefaultOperationPlanner.applyProgress(
+            steps,
+            BackupProgress(
+                stage = SnapshotKind.DATA.key,
+                state = "done",
+                files = 12,
+                errors = 2,
+                total = 1000,
+                current = 1000,
+                full = true
+            )
+        ).first { it.kind == SnapshotKind.DATA }
+
+        assertEquals(BackupStepStatus.DONE, done.status)
+        assertEquals(12L, done.files)
+        assertEquals(2L, done.errors)
+        assertEquals(1000L, done.current)
+    }
+
+    // ==================== 恢复前置判断 ====================
     @Test
     fun `没勾选任何内容时不允许恢复`() {
         val reason = DefaultOperationPlanner.restoreBlockedReason(entry(SnapshotKind.APK), emptySet(), true)

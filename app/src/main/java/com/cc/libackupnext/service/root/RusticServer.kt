@@ -4,7 +4,6 @@ import android.content.Context
 import android.os.IBinder
 import android.os.SharedMemory
 import android.util.Log
-import com.cc.libackupnext.data.BackupProgress
 import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.json.BackupOptions
@@ -13,7 +12,6 @@ import com.cc.libackupnext.data.json.InitRepoRequest
 import com.cc.libackupnext.data.json.OkResponse
 import com.cc.libackupnext.data.json.RestoreSnapshotsRequest
 import com.cc.libackupnext.data.json.SystemDataCountsResponse
-import com.cc.libackupnext.service.IBackupProgressCallback
 import com.cc.libackupnext.service.IRusticService
 import com.cc.libackupnext.service.json.parseJson
 import com.cc.libackupnext.service.json.toJsonText
@@ -75,7 +73,7 @@ object RusticServer {
     private external fun nativeInitRepo(buffer: ByteBuffer): Int
 
     /**
-     * 备份，进度持续写进缓冲区的进度区。
+     * 备份。进度不写在这块缓冲区里，而是写进 [nativeSetProgress] 安装的进度区。
      *
      * @return 0 成功；1 业务失败（原因写回缓冲区）；2 共享内存不可用。
      */
@@ -107,8 +105,24 @@ object RusticServer {
     /** 删除一批快照。 */
     private external fun nativeDeleteSnapshots(buffer: ByteBuffer): Int
 
-    /** 把快照恢复到指定目录。 */
+    /** 把快照恢复到指定目录（进度同样走安装好的进度区）。 */
     private external fun nativeRestore(buffer: ByteBuffer): Int
+
+    /**
+     * 安装这笔操作的进度区；调用后所有进度都写进这块内存，直到 [nativeClearProgress]。
+     *
+     * @param stages 各格对应的 stage，逗号分隔，**顺序就是格号**。这份清单来自
+     *   [SnapshotKind]，所以以后加新的备份类型不用改 Rust。
+     * @return 0 成功；1 区域太小；2 共享内存不可用。**失败不是错误**：
+     *   调用方按「这次没有实时进度」继续跑，不能让备份因此失败。
+     */
+    private external fun nativeSetProgress(buffer: ByteBuffer, stages: String): Int
+
+    /** 摘掉进度区（操作结束 / 失败都要调，否则会留一个失效指针）。 */
+    private external fun nativeClearProgress(): Int
+
+    /** root 侧编排的步骤状态（恢复的权限 / 系统数据都不是 rustic 干的）。 */
+    private external fun nativeEmitProgress(stage: String, state: String, reason: String): Int
 
     /** 回收仓库空间（prune）。 */
     private external fun nativePrune(buffer: ByteBuffer): Int
@@ -159,6 +173,57 @@ object RusticServer {
             native: (ByteBuffer) -> Int,
             failText: String = "操作失败"
         ): String = runSimpleNative(request, native, nativeError, failText)
+
+        /**
+         * 安装这笔操作的进度区，返回「收尾时调一次」的清理动作。
+         *
+         * 进度区由主进程创建、随 AIDL 传进来；这里只映射 + 交给 Rust。
+         * 映射 / 安装失败都只记一条日志并返回 null：这次没有实时进度，但备份照跑 ——
+         * 进度是附加信息，任何情况下都不该变成操作失败的理由。
+         */
+        private fun installProgress(progress: SharedMemory?, op: String?): (() -> Unit)? {
+            if (progress == null) return null
+            val buffer = runCatching { progress.mapReadWrite() }.getOrNull()
+            if (buffer == null) {
+                AppLog.w(TAG, "进度区映射失败，这次没有实时进度", op = op)
+                runCatching { progress.close() }
+                return null
+            }
+            // native 没加载成功 / 区域太小都只降级，不能让备份因此失败
+            val installed = runCatching { nativeSetProgress(buffer, progressStages) }.getOrDefault(-1)
+            if (installed != 0) {
+                AppLog.w(TAG, "安装进度区失败（code=$installed），这次没有实时进度", op = op)
+            }
+            // 映射必须活到操作结束：MappedByteBuffer 是唯一持有这块 mmap 的对象，
+            // 一旦被 GC 就会 munmap，而 Rust 手里还留着它的地址（写进去就是 SIGSEGV）。
+            // 所以在这里存一份强引用，收尾时（nativeClearProgress 之后）再放掉。
+            progressMapping = buffer
+            return {
+                runCatching { nativeClearProgress() }
+                progressMapping = null
+                runCatching { progress.close() }
+            }
+        }
+
+        /**
+         * 当前操作的进度区映射。
+         *
+         * **不能是局部变量**：局部引用一消失，`MappedByteBuffer` 就可能被 GC，
+         * 内核随之 `munmap`，而 `:root` 里的 Rust 还拿着这个地址在写进度
+         * （实测表现为备份跑到一半 root 进程 SIGSEGV，栈落在槽正文的偏移上）。
+         */
+        @Volatile
+        private var progressMapping: ByteBuffer? = null
+
+        /**
+         * 进度槽要认的 stage 清单，逗号分隔、**顺序即格号**。
+         *
+         * 来源是 [SnapshotKind]，Rust 侧不再写死一张表 —— 以后加新的备份类型只改枚举，
+         * Rust 不用动（写端按这张表映射，读端按槽里的 `stage` 字段认人）。
+         */
+        private val progressStages: String by lazy {
+            SnapshotKind.entries.joinToString(",") { it.key }
+        }
 
         /** 查询请求：转给 [runQueryNative]，结果 JSON 原样回给主进程。 */
         private fun runQuery(
@@ -286,20 +351,23 @@ object RusticServer {
             OkResponse(ok = false, error = t.message ?: "统计失败").toJsonText()
         }
 
-        override fun restoreSnapshots(request: String, callback: IBackupProgressCallback?): String {
+        override fun restoreSnapshots(request: String, progress: SharedMemory?): String {
             nativeError?.let { return it }
             val op = opOf(request)
             val startedAt = System.currentTimeMillis()
             AppLog.i(TAG, "root restore 开始", op = op)
 
-            fun emit(stage: String, state: String) {
-                // 进度帧只有 256 字节：encodeDefaults=false 保证不写 files / reason
-                val json = BackupProgress(stage = stage, state = state).toJsonText()
-                runCatching { callback?.onProgress(json) }
+            /**
+             * 步骤状态是这边编排的（权限 / 系统数据都不是 rustic 干的），
+             * 手里没有进度区指针，交给 Rust 写进当前安装的那一格。
+             */
+            fun emit(stage: String, state: String, reason: String = "") {
+                runCatching { nativeEmitProgress(stage, state, reason) }
             }
 
             fun emit(kind: SnapshotKind, state: String) = emit(kind.key, state)
 
+            val release = installProgress(progress, op)
             return try {
                 val options = request.parseJson<RestoreSnapshotsRequest>()
                 val packageName = options.packageName
@@ -331,8 +399,7 @@ object RusticServer {
                         uid = uid,
                         gid = gid,
                         parentContext = true,
-                        dirMode = "2770",
-                        onProgress = callback
+                        dirMode = "2770"
                     )
                     if (error != null) {
                         emit(SnapshotKind.DIR, "failed")
@@ -354,8 +421,7 @@ object RusticServer {
                         id,
                         dir.absolutePath,
                         delete = false,
-                        stage = SnapshotKind.APK.key,
-                        onProgress = callback
+                        stage = SnapshotKind.APK.key
                     )
                     if (error.isNotBlank()) {
                         emit(SnapshotKind.APK, "failed")
@@ -451,8 +517,7 @@ object RusticServer {
                         delete = deleteFirst,
                         uid = appUid,
                         gid = spec.gid,
-                        dirMode = spec.dirMode,
-                        onProgress = callback
+                        dirMode = spec.dirMode
                     )
                     if (error != null) {
                         emit(kind, "failed")
@@ -503,15 +568,20 @@ object RusticServer {
             } catch (t: Throwable) {
                 AppLog.e(TAG, "restoreSnapshots failed", t, op)
                 "恢复异常：${t.message ?: t.javaClass.simpleName}"
+            } finally {
+                release?.invoke()
             }
         }
 
-        override fun backup(request: String, callback: IBackupProgressCallback?): String {
+        override fun backup(request: String, progress: SharedMemory?): String {
             nativeError?.let { return it }
             val op = opOf(request)
             val startedAt = System.currentTimeMillis()
             AppLog.i(TAG, "root backup 开始：构建 rustic 请求", op = op)
 
+            // 进度区在整笔操作开始前装上、结束后摘掉：恢复流程的步骤状态是这边
+            // 用 nativeEmitProgress 写的，也要用同一个进度区
+            val release = installProgress(progress, op)
             return try {
                 val options = request.parseJson<BackupOptions>()
                 val built = rusticRequest.build(options) ?: return "没有需要备份的内容"
@@ -528,8 +598,6 @@ object RusticServer {
                     val buffer = shared.mapReadWrite()
                     writeFrameAt(buffer, 0, rustRequest)
 
-                    val poller = RusticProgressPoller(buffer, callback)
-                    poller.start()
                     try {
                         val code = nativeBackup(buffer)
                         AppLog.i(
@@ -549,7 +617,6 @@ object RusticServer {
                             failureJson(response, "备份失败（code=$code）")
                         }
                     } finally {
-                        poller.stop()
                         backupSupport.cleanupSystemItems(prepared)
                     }
                 } finally {
@@ -558,6 +625,8 @@ object RusticServer {
             } catch (t: Throwable) {
                 AppLog.e(TAG, "backup failed", t, op)
                 "备份异常：${t.message ?: t.javaClass.simpleName}"
+            } finally {
+                release?.invoke()
             }
         }
 

@@ -1,7 +1,7 @@
 // IRusticService.aidl
 package com.cc.libackupnext.service;
 
-import com.cc.libackupnext.service.IBackupProgressCallback;
+import android.os.SharedMemory;
 
 
 interface IRusticService {
@@ -44,10 +44,10 @@ interface IRusticService {
    * 备份一个应用。
    *
    * @param request JSON：{packageName, userId, apk, user, data, timestamp}
-   * @param callback 进度回调，可为 null
+   * @param progress 进度区（主进程创建、按 stage 分槽，布局见 progress_slots），可为 null
    * @return 成功返回空字符串；失败返回具体错误信息
    */
-  String backup(String request, IBackupProgressCallback callback);
+  String backup(String request, in SharedMemory progress);
 
   /**
    * 按 label 前缀（包名）查询快照。
@@ -112,8 +112,9 @@ interface IRusticService {
    * 恢复一批快照。
    *
    * @param request JSON：{userId, packageName, items:[{kind, id}]}
+   * @param progress 进度区，可为 null
    */
-  String restoreSnapshots(String request, IBackupProgressCallback callback);
+  String restoreSnapshots(String request, in SharedMemory progress);
 
   /**
    * 系统数据（Wi-Fi / 联系人 / 通话记录）各有多少条，列表页副标题用。

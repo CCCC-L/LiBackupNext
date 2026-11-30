@@ -16,6 +16,8 @@ import kotlinx.serialization.Serializable
  * @param current 字节进度已处理量
  * @param transferred 已过网字节（只有 `transfer` 帧带）：备份是上传量，恢复是下载量
  * @param transferSpeed 传输速度，字节/秒（只有 `transfer` 帧带）
+ * @param full 这一条是**该步骤的完整状态**（进度通道的槽内容）：所有字段都有效，
+ *   读端整体替换，不需要合并。传输 / 媒体索引这类主进程自己合成的帧是 false。
  */
 @Serializable
 data class BackupProgress(
@@ -27,7 +29,8 @@ data class BackupProgress(
     val total: Long = 0,
     val current: Long = 0,
     val transferred: Long = 0,
-    val transferSpeed: Long = 0
+    val transferSpeed: Long = 0,
+    val full: Boolean = false
 ) {
     /** 中断帧给用户的那句话：wire 查 [FailureReason]，认不出按「连不上」兜底。 */
     val interruptedText: String
