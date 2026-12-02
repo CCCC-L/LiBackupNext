@@ -67,11 +67,11 @@ fun DetailHeader(
                     .clip(MaterialTheme.shapes.large)
                     .clickable(enabled = canInteract && hasActions) { showOptions = true }
                     .dimmedWhen(target.isUninstalled)
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 target.Icon()
-                Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(14.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -96,7 +96,9 @@ fun DetailHeader(
                     Text(
                         text = target.subtitle,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     target.version?.let { version ->
                         Spacer(modifier = Modifier.height(2.dp))

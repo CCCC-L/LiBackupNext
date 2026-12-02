@@ -666,10 +666,11 @@ fun AppTopBar(
                     ) {
                         Icon(middleIcon, contentDescription = null)
                     }
+                    if (showSortMenu) {
+                        viewModel?.let { SortMenu(it, sortMenuExtra, showSortTypes) }
+                    }
                 }
             }
-
-            if (showSortMenu) viewModel?.let { SortMenu(it, sortMenuExtra, showSortTypes) }
             }
         }
     )

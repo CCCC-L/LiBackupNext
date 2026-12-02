@@ -47,7 +47,7 @@ fun BackupEntryRow(
         title = entry.version?.takeIf { it.isNotBlank() }?.let { "${entry.title} $it" } ?: entry.title,
         subtitle = listOfNotNull(entry.userName, formatShortDateTime(entry.time))
             .joinToString(" · "),
-        bottomText = entry.description ?: "无备注",
+        bottomText = entry.description.orEmpty(),
         onClick = onClick,
         shape = shape,
         // 备份记录行是次级信息：标题比主列表小一档且不加粗

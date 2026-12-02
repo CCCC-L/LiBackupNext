@@ -21,7 +21,7 @@ import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.target.TargetSpecs
 import com.cc.libackupnext.data.target.TargetViewKind
 import com.cc.libackupnext.ui.BottomBarContentSpace
-import com.cc.libackupnext.ui.PageContentHorizontalPadding
+import com.cc.libackupnext.ui.BottomBarHorizontalInset
 import com.cc.libackupnext.ui.PageContentPadding
 import com.cc.libackupnext.ui.component.AppItemCard
 import com.cc.libackupnext.ui.component.AppListContainer
@@ -112,9 +112,8 @@ fun TargetListScreen(
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    // 和页面底部留白一致，别让悬浮按钮被底栏压住
                     .padding(
-                        end = PageContentHorizontalPadding,
+                        end = BottomBarHorizontalInset,
                         bottom = BottomBarContentSpace
                     )
             ) {
@@ -163,7 +162,7 @@ private fun ListContent(
             subtitle = view.subtitle,
             // 目录的备份列表跨用户共享，查概况要用归一后的身份
             bottomText = if (showBackupCount) {
-                "${summaries[MediaPath.backupKey(row.item.packageName)]?.count ?: 0}个备份"
+                "${summaries[MediaPath.backupKey(row.item.packageName)]?.count ?: 0} 个备份"
             } else {
                 ""
             },

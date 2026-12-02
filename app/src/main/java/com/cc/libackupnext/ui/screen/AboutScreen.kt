@@ -192,7 +192,7 @@ fun AboutScreen(
             )
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "特别鸣谢：rustic · rclone · 数据备份 · 备份工具箱 · Metric",
+                text = "特别鸣谢：rustic · rclone\n数据备份 · 备份工具箱 · Metric",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.tertiary

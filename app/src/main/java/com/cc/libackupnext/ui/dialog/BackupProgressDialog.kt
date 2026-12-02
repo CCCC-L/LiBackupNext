@@ -1,9 +1,6 @@
 package com.cc.libackupnext.ui.dialog
 
 import android.os.SystemClock
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -40,6 +37,7 @@ import com.cc.libackupnext.data.BackupStepStatus
 import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.service.gateway.BackendErrors
 import com.cc.libackupnext.ui.component.AppSurfaceDialog
+import com.cc.libackupnext.ui.theme.rememberProgressFraction
 import com.cc.libackupnext.ui.util.formatSize
 import com.cc.libackupnext.util.AppLog
 import kotlinx.coroutines.delay
@@ -307,11 +305,7 @@ private fun ProgressHeader(
             0f
         }
         // 线性缓动：进度要匀速追赶。用 ease-in-out 会一顿一顿，反而显得卡
-        val fraction by animateFloatAsState(
-            targetValue = target,
-            animationSpec = tween(durationMillis = 350, easing = LinearEasing),
-            label = "backup-progress"
-        )
+        val fraction by rememberProgressFraction(target)
         // 波幅固定：默认实现会随进度衰减，99% 时压成一条直线
         val amplitude = with(LocalDensity.current) { 3.dp.toPx() }
 

@@ -1361,10 +1361,10 @@ private fun BackupSelectRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(modifier = Modifier.dimmedWhen(missing)) {
-                // 批量页不查仓库里的图标，省一次「有没有 icon 快照」的查询
-                TargetIconBox(target, app, size = 40.dp, useBackupIcon = false)
+                // 批量页不查仓库里的图标，省一次「有没有 icon 快照」的查询。
+                TargetIconBox(target, app, size = 48.dp, useBackupIcon = false)
             }
-            Spacer(modifier = Modifier.width(12.dp))
+            Spacer(modifier = Modifier.width(14.dp))
 
             // 点这一块进应用详情页；点行的其他地方是勾选。多选模式下整行都只切换选中
             val rowTone = when {
@@ -1399,7 +1399,7 @@ private fun BackupSelectRow(
                 captionMaxLines = 1,
                 extra = {
                     RowTextLine(
-                        text = AnnotatedString("${summary?.count ?: 0}个备份"),
+                        text = AnnotatedString("${summary?.count ?: 0} 个备份"),
                         density = RowTextDensity.Compact
                     )
                     // 新建页：时间跟着排序方式变；按名称排序 / 时间戳无效 / 没备份就不显示这一行

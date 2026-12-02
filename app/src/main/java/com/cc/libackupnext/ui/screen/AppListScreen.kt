@@ -5,8 +5,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -72,7 +70,9 @@ import com.cc.libackupnext.ui.di.LocalRepoReader
 import com.cc.libackupnext.ui.di.LocalViewPrefs
 import com.cc.libackupnext.ui.dialog.PendingRetryDialog
 import com.cc.libackupnext.ui.dialog.TagFilterDialog
-import com.cc.libackupnext.ui.theme.TabScrollDurationMs
+import com.cc.libackupnext.ui.theme.BottomBarEnter
+import com.cc.libackupnext.ui.theme.BottomBarExit
+import com.cc.libackupnext.ui.theme.TabScrollSpec
 import com.cc.libackupnext.ui.theme.pageTransitionSpec
 import com.cc.libackupnext.ui.util.sortTimeLabel
 import com.cc.libackupnext.util.AppLog
@@ -216,7 +216,7 @@ fun AppListScreen(
             try {
                 pagerState.animateScrollToPage(
                     tab.ordinal,
-                    animationSpec = tween(TabScrollDurationMs)
+                    animationSpec = TabScrollSpec
                 )
             } finally {
                 programmaticScroll = false
@@ -766,8 +766,8 @@ fun AppListScreen(
 
                     AnimatedVisibility(
                         visible = barVisible,
-                        enter = slideInVertically(tween(200)) { it },
-                        exit = slideOutVertically(tween(200)) { it },
+                        enter = BottomBarEnter,
+                        exit = BottomBarExit,
                         modifier = Modifier.align(Alignment.BottomCenter)
                     ) {
                         AppBottomBar(

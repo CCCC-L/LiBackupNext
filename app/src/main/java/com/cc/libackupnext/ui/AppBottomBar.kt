@@ -39,6 +39,17 @@ private val BOTTOM_BAR_HORIZONTAL_PADDING = 25.dp
 private val BOTTOM_BAR_TOP_PADDING = 8.dp
 private val BOTTOM_BAR_BOTTOM_PADDING = 25.dp
 
+/**
+ * 悬浮元素（FAB 这类）要贴的右边缘 = 底栏胶囊的右边缘。
+ * 底栏和 FAB 是同一层悬浮物，右边缘对不齐时看起来像各自飘着
+ */
+val BottomBarHorizontalInset: Dp = BOTTOM_BAR_HORIZONTAL_PADDING
+
+/**
+ * 悬浮层（底栏胶囊、FAB）共用的阴影。
+ */
+val FloatingLayerElevation: Dp = 2.dp
+
 /** 底栏内容区（选中块那一层）的上下内边距。 */
 private val BOTTOM_BAR_INNER_PADDING = 6.dp
 
@@ -112,7 +123,7 @@ fun AppBottomBar(
             ),
         shape = MaterialTheme.shapes.large,
         color = containerColor,
-        shadowElevation = 2.dp
+        shadowElevation = FloatingLayerElevation
     ) {
         BoxWithConstraints(
             modifier = Modifier

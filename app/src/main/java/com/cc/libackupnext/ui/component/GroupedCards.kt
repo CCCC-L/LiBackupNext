@@ -99,14 +99,14 @@ fun <T> AppListContainer(
 
 @Composable
 fun SectionTitle(text: String) {
-    // 撑满宽度：关于页的父 Column 是水平居中的，不撑满标题会跟着居中
+    // 撑满宽度：关于页的父 Column 是水平居中的，不撑满标题会跟着居中。
     Text(
         text = text,
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 4.dp, top = 12.dp, bottom = 6.dp)
+            .padding(top = 12.dp, bottom = 6.dp)
     )
 }
 
@@ -217,7 +217,7 @@ fun SettingsCard(
                     )
                 }
                 if (hint != null) {
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = hint,
                         style = MaterialTheme.typography.labelSmall,

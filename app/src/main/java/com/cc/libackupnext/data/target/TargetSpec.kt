@@ -117,7 +117,7 @@ object TargetSpecs {
             iconKey = "wifi",
             viewKind = TargetViewKind.SYSTEM,
             countText = { counts ->
-                counts[SnapshotKind.WIFI]?.let { "已保存 $it 个" } ?: "—"
+                counts[SnapshotKind.WIFI]?.let { "$it 个网络" } ?: "—"
             },
             helpLines = listOf(
                 "恢复：同名Wi-Fi 已存在就跳过，不会覆盖现有密码",
@@ -141,7 +141,7 @@ object TargetSpecs {
             iconKey = "contacts",
             viewKind = TargetViewKind.SYSTEM,
             countText = { counts ->
-                counts[SnapshotKind.CONTACTS]?.let { "共 $it 个" } ?: "—"
+                counts[SnapshotKind.CONTACTS]?.let { "$it 个联系人" } ?: "—"
             },
             helpLines = listOf(
                 "恢复：同名联系人的不同号会合并恢复",
@@ -158,7 +158,7 @@ object TargetSpecs {
             iconKey = "calls",
             viewKind = TargetViewKind.SYSTEM,
             countText = { counts ->
-                counts[SnapshotKind.CALLS]?.let { "共 $it 条" } ?: "—"
+                counts[SnapshotKind.CALLS]?.let { "$it 条记录" } ?: "—"
             },
             helpLines = listOf(
                 "注：备份时建议用其他软件也备份一次"

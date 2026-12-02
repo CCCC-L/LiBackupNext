@@ -2,10 +2,6 @@ package com.cc.libackupnext.ui.dialog
 
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -69,6 +65,7 @@ import com.cc.libackupnext.ui.component.AppDialog
 import com.cc.libackupnext.ui.component.AppListContainer
 import com.cc.libackupnext.ui.component.AppSurfaceDialog
 import com.cc.libackupnext.ui.di.LocalDirectoryBrowser
+import com.cc.libackupnext.ui.theme.FadeContentTransform
 import com.cc.libackupnext.ui.theme.dialogContainer
 import com.cc.libackupnext.ui.theme.pageTransitionSpec
 import kotlinx.coroutines.delay
@@ -401,10 +398,8 @@ fun FolderPickerDialog(
         // 当前路径跟着目录切换淡入淡出；刷新 / 新建时 path 不变，不会重放
         AnimatedContent(
             targetState = page.path,
-            transitionSpec = {
-                fadeIn(animationSpec = tween(200)) togetherWith
-                        fadeOut(animationSpec = tween(200))
-            },
+            // 纯淡入淡出，规格见 ui/theme/Animation.kt
+            transitionSpec = { FadeContentTransform },
             label = "FolderPathTransition"
         ) { path ->
             // 按本页 path 算，旧页滑出期间不会串成新路径

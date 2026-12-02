@@ -4,6 +4,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -15,6 +16,7 @@ import com.cc.libackupnext.data.BackupTarget
 import com.cc.libackupnext.data.FolderPickerLauncher
 import com.cc.libackupnext.data.FolderPickerMode
 import com.cc.libackupnext.data.MediaPath
+import com.cc.libackupnext.ui.FloatingLayerElevation
 import com.cc.libackupnext.util.AppLog
 
 /**
@@ -99,7 +101,13 @@ fun FileListScreen(
             FloatingActionButton(
                 onClick = pickFolder,
                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                elevation = FloatingActionButtonDefaults.elevation(
+                    defaultElevation = FloatingLayerElevation,
+                    pressedElevation = FloatingLayerElevation,
+                    focusedElevation = FloatingLayerElevation,
+                    hoveredElevation = FloatingLayerElevation
+                )
             ) {
                 Icon(Icons.Filled.CreateNewFolder, contentDescription = "添加文件夹")
             }

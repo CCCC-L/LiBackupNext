@@ -7,7 +7,9 @@ import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColor
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
@@ -21,6 +23,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
@@ -72,6 +75,9 @@ const val WelcomeTransitionMs = 300
 const val WelcomeFadeOutMs = 200
 /** 点击底栏切页签时，Pager 滚动到目标页的时长。 */
 const val TabScrollDurationMs = 300
+
+/** 点底栏切页签时 Pager 的滚动规格（和上面那个时长是同一件事，别各写一个 tween）。 */
+val TabScrollSpec: AnimationSpec<Float> = tween(TabScrollDurationMs)
 private const val PAGE_TRANSITION_DURATION_MS = 300
 private const val ROW_COLOR_DURATION_MS = 180
 /** 未完成批次的闪红呼吸周期（单程）。 */
@@ -446,3 +452,31 @@ val WelcomeSectionExit: ExitTransition =
     shrinkVertically(tween(WelcomeTransitionMs), shrinkTowards = Alignment.Top) +
             slideOutVertically(tween(WelcomeTransitionMs)) { -it / 3 } +
             fadeOut(tween(WelcomeFadeOutMs))
+
+// ================================================================
+//  通用淡入淡出 / 底栏进出 / 进度追赶
+// ================================================================
+
+/** 通用淡入淡出时长：内容整体替换、没有方向性的过渡都用它。 */
+const val FadeDurationMs = 200
+
+/** 纯淡入淡出：内容整体替换、没有方向性时用（文件夹选择弹窗的「当前路径」）。 */
+val FadeContentTransform: ContentTransform =
+    fadeIn(tween(FadeDurationMs)) togetherWith fadeOut(tween(FadeDurationMs))
+
+/** 底栏进出：从下方滑入 / 滑出。 */
+val BottomBarEnter: EnterTransition = slideInVertically(tween(FadeDurationMs)) { it }
+val BottomBarExit: ExitTransition = slideOutVertically(tween(FadeDurationMs)) { it }
+
+/** 进度数值追赶目标值的时长。 */
+private const val PROGRESS_CATCH_UP_MS = 350
+
+/**
+ * 进度条数值：线性缓动匀速追赶 [target]。
+ */
+@Composable
+fun rememberProgressFraction(target: Float): State<Float> = animateFloatAsState(
+    targetValue = target,
+    animationSpec = tween(PROGRESS_CATCH_UP_MS, easing = LinearEasing),
+    label = "progressFraction"
+)
