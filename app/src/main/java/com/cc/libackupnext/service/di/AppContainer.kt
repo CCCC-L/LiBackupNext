@@ -30,6 +30,8 @@ import com.cc.libackupnext.service.media.AndroidMediaRescanner
 import com.cc.libackupnext.service.media.MediaRescanner
 import com.cc.libackupnext.service.progress.DefaultOperationPlanner
 import com.cc.libackupnext.service.progress.OperationPlanner
+import com.cc.libackupnext.service.profile.PrefsProfileTransfer
+import com.cc.libackupnext.service.profile.ProfileTransfer
 import com.cc.libackupnext.service.rclone.RcloneClient
 import com.cc.libackupnext.service.root.RootMediaFileLister
 import com.cc.libackupnext.service.tags.AppTags
@@ -93,6 +95,15 @@ class AppContainer(private val app: Application) {
 
     /** 标签：列表过滤、批量改标签、详情页展示都走它。 */
     val appTags: AppTags by lazy { PrefsAppTags(appTagsPrefs) }
+
+    /**
+     * 配置的导出 / 恢复（标签 + 黑名单 + 设置）。
+     */
+    val profileTransfer: ProfileTransfer by lazy {
+        PrefsProfileTransfer(
+            app, appTagsPrefs, blocklistPrefs, viewPrefs, backupPrefs, repoPrefs
+        )
+    }
 
     // ==================== 仓库访问 ====================
 

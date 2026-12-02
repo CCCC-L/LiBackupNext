@@ -161,7 +161,8 @@ fun <T> LazyListScope.cardGroup(
 fun SettingsCard(
     shape: Shape,
     title: String,
-    subtitle: String,
+    /** 说明；null 表示这一行只有标题（设置页的「导出 / 恢复」这类纯动作行）。 */
+    subtitle: String? = null,
     modifier: Modifier = Modifier,
     /** 说明下面的小字提示（「推荐关闭」这类），不传就没有这一行。 */
     hint: String? = null,
@@ -205,14 +206,16 @@ fun SettingsCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = subtitleColor,
-                    maxLines = subtitleMaxLines,
-                    overflow = TextOverflow.Ellipsis
-                )
+                if (subtitle != null) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = subtitleColor,
+                        maxLines = subtitleMaxLines,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 if (hint != null) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(

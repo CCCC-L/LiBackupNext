@@ -14,6 +14,9 @@ interface Blocklist {
     /** 批量加入。已经在里面的包会被忽略。 */
     fun add(packageNames: Collection<String>)
 
+    /** 整体替换：导入配置时用，语义是覆盖而不是合并。 */
+    fun replace(packageNames: Set<String>)
+
     fun remove(packageName: String)
 
     /** 清空整个黑名单：所有被排除的应用重新出现在列表里。 */
@@ -25,6 +28,8 @@ class PrefsBlocklist(private val prefs: BlocklistPrefs) : Blocklist {
     override val keys: StateFlow<Set<String>> get() = prefs.keys
 
     override fun add(packageNames: Collection<String>) = prefs.addAll(packageNames)
+
+    override fun replace(packageNames: Set<String>) = prefs.replace(packageNames)
 
     override fun remove(packageName: String) = prefs.remove(packageName)
 

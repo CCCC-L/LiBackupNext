@@ -129,6 +129,8 @@ internal class SharedRepoPrefs(context: Context) : RepoPrefs {
         }
     }
 
+    override fun setSavedRepos(repos: List<SavedRepo>) = writeSavedRepos(repos)
+
     override fun addSavedRepo(record: SavedRepo) {
         writeSavedRepos(savedRepos.filter { it.location != record.location } + record)
     }
@@ -282,6 +284,18 @@ internal class SharedBlocklistPrefs(context: Context) : BlocklistPrefs {
         if (next == state.value) return
         prefs.edit { putStringSet(Keys.BLOCKLIST, next) }
         state.value = next
+    }
+
+    override fun replace(packageNames: Set<String>) {
+        val cleaned = packageNames.filter { it.isNotBlank() }.toSet()
+        // 没有变化就不写盘
+        if (cleaned == state.value) return
+        if (cleaned.isEmpty()) {
+            prefs.edit { remove(Keys.BLOCKLIST) }
+        } else {
+            prefs.edit { putStringSet(Keys.BLOCKLIST, cleaned) }
+        }
+        state.value = cleaned
     }
 
     override fun remove(packageName: String) {

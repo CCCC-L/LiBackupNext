@@ -721,6 +721,8 @@ fun AppListScreen(
                                 repoAddress = currentRepoAddress,
                                 onSettingChanged = {
                                     viewModel.loadList(scrollToTop = false)
+                                    // 恢复配置会整体换掉已保存仓库清单，清单是 remember(repoRevision) 的
+                                    repoRevision++
                                 },
                                 onOpenRepoList = { route = AppRoute.REPOS },
                                 onOpenAbout = { route = AppRoute.ABOUT }

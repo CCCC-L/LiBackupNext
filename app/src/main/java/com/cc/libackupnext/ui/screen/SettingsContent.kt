@@ -1,6 +1,7 @@
 package com.cc.libackupnext.ui.screen
 
 import android.content.ClipData
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
@@ -41,6 +42,8 @@ import com.cc.libackupnext.ui.component.SettingsCard
 import com.cc.libackupnext.ui.di.LocalBackupPrefs
 import com.cc.libackupnext.ui.di.LocalRepoWriter
 import com.cc.libackupnext.ui.di.LocalViewPrefs
+import com.cc.libackupnext.ui.dialog.ProfileMode
+import com.cc.libackupnext.ui.dialog.ProfileTransferDialog
 import com.cc.libackupnext.ui.dialog.PruneProgressDialog
 import com.cc.libackupnext.ui.util.AppIconStore
 import com.cc.libackupnext.ui.util.formatSize
@@ -83,6 +86,8 @@ fun SettingsContent(
     val writer = LocalRepoWriter.current
     val backupPrefs = LocalBackupPrefs.current
     val viewPrefs = LocalViewPrefs.current
+    // 下面那些开关是 remember 出来的本地副本，恢复成功后把它加一，所有 remember(key) 重新取一次初值。
+    var prefsVersion by remember { mutableStateOf(0) }
     // 整理仓库（prune）
     var showCleanConfirm by remember { mutableStateOf(false) }
     var cleaning by remember { mutableStateOf(false) }
@@ -102,17 +107,27 @@ fun SettingsContent(
         }
     }
 
-    var backupSelf by remember { mutableStateOf(backupPrefs.backupSelf) }
-    var rescanMedia by remember { mutableStateOf(backupPrefs.rescanMediaAfterRestore) }
-    var restoreSsaid by remember { mutableStateOf(backupPrefs.restoreSsaid) }
+    var backupSelf by remember(prefsVersion) { mutableStateOf(backupPrefs.backupSelf) }
+    var rescanMedia by remember(prefsVersion) {
+        mutableStateOf(backupPrefs.rescanMediaAfterRestore)
+    }
+    var restoreSsaid by remember(prefsVersion) { mutableStateOf(backupPrefs.restoreSsaid) }
     val screenOnEnabled by screenOnSetting.enabled.collectAsState()
-    var fetchIconFromRepo by remember { mutableStateOf(backupPrefs.fetchIconFromRepo) }
-    var checkUpdateOnLaunch by remember { mutableStateOf(viewPrefs.checkUpdateOnLaunch) }
-    var verboseLog by remember { mutableStateOf(viewPrefs.verboseLog) }
+    var fetchIconFromRepo by remember(prefsVersion) {
+        mutableStateOf(backupPrefs.fetchIconFromRepo)
+    }
+    var checkUpdateOnLaunch by remember(prefsVersion) {
+        mutableStateOf(viewPrefs.checkUpdateOnLaunch)
+    }
+    var verboseLog by remember(prefsVersion) { mutableStateOf(viewPrefs.verboseLog) }
     var exporting by remember { mutableStateOf(false) }
+    // 配置弹窗：null = 关着，非 null = 正在导出 / 恢复
+    var profileMode by remember { mutableStateOf<ProfileMode?>(null) }
+    // 恢复时选好的文件
+    var importUri by remember { mutableStateOf<Uri?>(null) }
 
     // 最大备份数：0 表示不限，滑块直接改
-    var retentionLimit by remember { mutableStateOf(backupPrefs.retentionLimit) }
+    var retentionLimit by remember(prefsVersion) { mutableStateOf(backupPrefs.retentionLimit) }
 
     // 系统文件选择器：用户自己选目录和文件名，不需要任何权限
     val exportLogs = rememberLauncherForActivityResult(
@@ -128,6 +143,15 @@ fun SettingsContent(
                         "导出失败：${result.exceptionOrNull()?.message ?: "未知错误"}")
             }
         }
+    }
+
+    // 恢复：先让用户选文件，选到了才弹密码框
+    val pickProfile = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importUri = uri
+        profileMode = ProfileMode.IMPORT
     }
 
     Column(
@@ -263,6 +287,32 @@ fun SettingsContent(
         AppearanceSection()
 
         CardGroup(
+            "数据",
+            { shape ->
+                SettingsCard(
+                    shape = shape,
+                    title = "导出",
+                    onClick = { profileMode = ProfileMode.EXPORT }
+                )
+            },
+            { shape ->
+                SettingsCard(
+                    shape = shape,
+                    title = "恢复",
+                    onClick = {
+                        pickProfile.launch(
+                            arrayOf(
+                                "application/json",
+                                "text/plain",
+                                "application/octet-stream"
+                            )
+                        )
+                    }
+                )
+            }
+        )
+
+        CardGroup(
             "日志",
             { shape ->
                 SettingsCard(
@@ -393,6 +443,25 @@ fun SettingsContent(
 
     if (cleaning) {
         PruneProgressDialog()
+    }
+
+    // 导出 / 恢复共用一个弹窗：失败原因就地显示，不再用 toast
+    profileMode?.let { mode ->
+        ProfileTransferDialog(
+            mode = mode,
+            fileUri = if (mode == ProfileMode.IMPORT) importUri else null,
+            onDismiss = {
+                profileMode = null
+                importUri = null
+            },
+            onFinished = {
+                profileMode = null
+                importUri = null
+                // 恢复会换掉标签 / 黑名单 / 设置 / 仓库清单，页面得重新取一次初值
+                prefsVersion++
+                onSettingChanged()
+            }
+        )
     }
 
 }

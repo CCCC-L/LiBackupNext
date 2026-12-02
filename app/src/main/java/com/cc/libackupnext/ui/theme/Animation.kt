@@ -1,6 +1,8 @@
 package com.cc.libackupnext.ui.theme
 
 import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColor
@@ -16,7 +18,10 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -30,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
@@ -62,6 +68,8 @@ const val SearchBarDurationMs = 300
 const val SearchButtonHideMs = 250
 /** 引导页 Root 卡片转场时长。 */
 const val WelcomeTransitionMs = 300
+/** 引导页卡片退场时纯淡出的时长（比结构动画快一点）。 */
+const val WelcomeFadeOutMs = 200
 /** 点击底栏切页签时，Pager 滚动到目标页的时长。 */
 const val TabScrollDurationMs = 300
 private const val PAGE_TRANSITION_DURATION_MS = 300
@@ -423,3 +431,18 @@ fun rememberPendingRetryPulse(active: Boolean): Color? {
     )
     return pulse
 }
+
+// ================================================================
+//  引导页
+// ================================================================
+
+/** 引导页区块：高度展开 + 淡入。 */
+val WelcomeSectionEnter: EnterTransition =
+    expandVertically(tween(WelcomeTransitionMs), expandFrom = Alignment.Top) +
+            fadeIn(tween(WelcomeTransitionMs))
+
+/** 引导页区块：高度收缩 + 上移 + 淡出。 */
+val WelcomeSectionExit: ExitTransition =
+    shrinkVertically(tween(WelcomeTransitionMs), shrinkTowards = Alignment.Top) +
+            slideOutVertically(tween(WelcomeTransitionMs)) { -it / 3 } +
+            fadeOut(tween(WelcomeFadeOutMs))

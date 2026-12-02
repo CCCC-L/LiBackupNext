@@ -222,18 +222,21 @@ fun RepoSetupForm(
 
         if (showActions) {
             Spacer(Modifier.height(12.dp))
+            val actionShape = MaterialTheme.shapes.large
             if (isLocal) {
                 Button(
                     onClick = onInit,
                     enabled = enabled && repo.canInit() && passwordsMatch && !isTesting,
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("初始化 rustic 仓库") }
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = actionShape
+                ) { Text("初始化仓库") }
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                     Button(
                         onClick = { onConnectedAction {} },
                         enabled = enabled && repo.isComplete() && !isTesting,
                         modifier = Modifier.weight(1f),
+                        shape = actionShape,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.surfaceContainerHigh,
                             contentColor = colors.onSurface
@@ -242,8 +245,9 @@ fun RepoSetupForm(
                     Button(
                         onClick = onInit,
                         enabled = enabled && repo.canInit() && passwordsMatch && !isTesting,
-                        modifier = Modifier.weight(1f)
-                    ) { Text("初始化 rustic 仓库") }
+                        modifier = Modifier.weight(1f),
+                        shape = actionShape
+                    ) { Text("初始化仓库") }
                 }
             }
         }

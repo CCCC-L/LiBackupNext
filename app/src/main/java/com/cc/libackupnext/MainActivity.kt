@@ -42,6 +42,7 @@ import com.cc.libackupnext.ui.di.LocalAppTags
 import com.cc.libackupnext.ui.di.LocalBackupTargets
 import com.cc.libackupnext.ui.di.LocalBackupUseCase
 import com.cc.libackupnext.ui.di.LocalBlocklist
+import com.cc.libackupnext.ui.di.LocalProfileTransfer
 import com.cc.libackupnext.ui.di.LocalDeviceGateway
 import com.cc.libackupnext.ui.di.LocalDirectoryBrowser
 import com.cc.libackupnext.ui.di.LocalOperationPlanner
@@ -93,6 +94,7 @@ class MainActivity : ComponentActivity() {
                 LocalPendingBatchStore provides container.pendingBatch,
                 LocalBlocklist provides container.blocklist,
                 LocalAppTags provides container.appTags,
+                LocalProfileTransfer provides container.profileTransfer,
             ) {
                 AppManagerTheme {
                     Surface(
@@ -275,7 +277,7 @@ private fun AppRoot(crashRecovery: Boolean) {
                         }
                     }
                 },
-                onInitRusticRepo = { path, password, remote ->
+                onInitRusticRepo = { path, password, remote, enterOnSuccess ->
                     if (!isInitializing && path.isNotBlank()) {
                         isInitializing = true
                         initError = null
@@ -293,6 +295,8 @@ private fun AppRoot(crashRecovery: Boolean) {
                                     // 远程配置和「已添加仓库」清单都由业务层在成功后统一写入
                                     if (remote == null) rusticPath = path
                                     isRepoReady = true
+                                    // 导入配置带出来的仓库：初始化成功就直接进主页面
+                                    if (enterOnSuccess) hasEnteredApp = true
                                     AppLog.toastOnMain("仓库初始化成功")
                                 }
                                 .onFailure {

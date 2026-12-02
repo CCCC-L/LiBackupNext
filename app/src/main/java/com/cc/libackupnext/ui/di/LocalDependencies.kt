@@ -13,6 +13,7 @@ import com.cc.libackupnext.service.gateway.RepoAdmin
 import com.cc.libackupnext.service.gateway.RepoReader
 import com.cc.libackupnext.service.gateway.RepoWriter
 import com.cc.libackupnext.service.progress.OperationPlanner
+import com.cc.libackupnext.service.profile.ProfileTransfer
 import com.cc.libackupnext.service.target.BackupTargets
 import com.cc.libackupnext.service.usecase.BackupUseCase
 import com.cc.libackupnext.service.usecase.RestoreUseCase
@@ -113,4 +114,15 @@ val LocalBlocklist = staticCompositionLocalOf<Blocklist> {
 /** 标签：批量改标签 / 按标签筛选。界面不直接改 prefs，理由同 [LocalBlocklist]。 */
 val LocalAppTags = staticCompositionLocalOf<AppTags> {
     error("AppTags 未提供：请确认 AppRoot 里有 CompositionLocalProvider")
+}
+
+/**
+ * 配置的导出 / 恢复（标签 + 黑名单 + 设置）。
+ *
+ * 单独一个 Local 而不是复用 [LocalAppTags] + [LocalBlocklist] + 两个 prefs：
+ * 设置页只需要「导出到 URI / 从 URI 读 / 覆盖写入」这三件事，
+ * 不该顺手拿到「怎么改标签」「怎么改黑名单」的完整能力。
+ */
+val LocalProfileTransfer = staticCompositionLocalOf<ProfileTransfer> {
+    error("ProfileTransfer 未提供：请确认 AppRoot 里有 CompositionLocalProvider")
 }

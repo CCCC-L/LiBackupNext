@@ -71,6 +71,11 @@ interface RepoPrefs : RepoDisplay {
 
     fun setRemoteRepos(repos: List<RemoteRepo>)
 
+    /**
+     * 整体替换已保存的仓库清单（导入配置用）。
+     */
+    fun setSavedRepos(repos: List<SavedRepo>)
+
     /** 初始化成功：同位置的老记录先删掉，再追加最新的（密码可能改过）。 */
     fun addSavedRepo(record: SavedRepo)
 
@@ -192,6 +197,11 @@ interface BlocklistPrefs {
 
     /** 批量加入；一次写盘，不按个循环。 */
     fun addAll(packageNames: Collection<String>)
+
+    /**
+     * 整体替换（导入配置用）。
+     */
+    fun replace(packageNames: Set<String>)
 
     fun remove(packageName: String)
 
