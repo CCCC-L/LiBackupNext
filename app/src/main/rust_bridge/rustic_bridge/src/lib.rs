@@ -2922,35 +2922,46 @@ fn collect_extras(
 
 // ==================== 进度区 ====================
 
-/// `RusticServer.nativeSetProgress(buffer: ByteBuffer): Int`
+/// `RusticServer.nativeSetProgress(fd: Int, size: Int, stages: String): Int`
 ///
-/// root 侧在整笔操作开始前调用：把这笔操作要写的进度区（主进程创建、随 AIDL 传进来）
-/// 安装成全局进度端。布局见 [`progress_slots`]。
+/// 安装本笔操作的进度端，布局见 [`progress_slots`]。
 ///
-/// 返回 0 成功，1 区域太小，2 共享内存不可用。**失败不是错误**：调用方应该按
-/// 「这次没有实时进度」继续跑，绝不能让备份因为进度通道失败而失败。
+/// 收 fd 而不是 `ByteBuffer`：映射由这里 `mmap`、也由这里 `munmap`。交给
+/// `MappedByteBuffer` 等于把撤销时机交给 GC —— 1.7.1 就是这么崩的。
+///
+/// 返回 0 成功，1 区域太小，2 fd 非法 / `mmap` 失败。**失败不是错误**：
+/// 按「这次没有实时进度」继续跑。
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeSetProgress<'local>(
     mut env: EnvUnowned<'local>,
     _this: JObject<'local>,
-    buffer: JByteBuffer<'local>,
+    fd: jint,
+    size: jint,
     stages: JString<'local>,
 ) -> jint {
     let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
         let stages: String = env.get_string(&stages)?.into();
-        let ptr = env.get_direct_buffer_address(&buffer)?;
-        let capacity = env.get_direct_buffer_capacity(&buffer)?;
 
-        if ptr.is_null() || capacity < progress_slots::REGION_SIZE {
+        // 兜住漏调 nativeClearProgress 的异常路径；旧映射由 ProgressMapping::drop 还回去。
+        clear_active_progress();
+        set_current_stage("");
+
+        if fd < 0 || size <= 0 {
+            return Ok(2);
+        }
+        let len = size as usize;
+        if len < progress_slots::REGION_SIZE {
             return Ok(1);
         }
 
+        // SAFETY: fd 仍然有效（调用方之后才 close），长度是共享内存的真实大小。
+        let Some(ptr) = map_progress(fd, len) else {
+            return Ok(2);
+        };
+
         let stages: Vec<&str> = stages.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-        clear_active_progress();
-        set_current_stage("");
-        // SAFETY: 这块内存由主进程创建、随 AIDL 传进来，本进程映射期间一直有效；
-        // 生命周期由 root 侧 Kotlin 的 nativeClearProgress 兜住。
-        set_active_progress(Arc::new(unsafe { ProgressCtx::new(ptr, &stages) }));
+        // SAFETY: 刚 mmap 成功、长度已校验；所有权移交给 ProgressCtx。
+        set_active_progress(Arc::new(unsafe { ProgressCtx::new(ptr, len, &stages) }));
         Ok(0)
     });
 
@@ -2959,15 +2970,15 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
 
 /// `RusticServer.nativeClearProgress()`
 ///
-/// 操作结束（含失败）后调用，把进度端摘掉：下次没安装时写入会被丢弃，
-/// 不会留着一个已经失效的指针。
+/// 操作结束（含失败）后调用，把进度端摘掉。
+///
+/// 这里不 `munmap`：映射的所有权在 [`ProgressCtx`] 手里，最后一个引用消失时由
+/// [`ProgressMapping`] 的 `Drop` 还回去 —— 顺序错误从类型上就不可能发生。
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeClearProgress<'local>(
     _env: EnvUnowned<'local>,
     _this: JObject<'local>,
 ) -> jint {
-    // 必须真的把进度端摘掉：主进程随后会关掉这块共享内存，留着它 Rust 就可能
-    // 继续往一块已经 munmap 的内存里写（现场是 SIGSEGV，栈落在槽正文偏移上）。
     clear_active_progress();
     set_current_stage("");
     0
@@ -3192,25 +3203,36 @@ fn backup_items(
 /// 两种写入源（步骤状态、rustic 的字节进度）先合并到内存里的状态表，再整格覆盖。
 struct ProgressCtx {
     board: Option<progress_slots::SlotBoard>,
+    /// 只有自己 mmap 出来的实例才有；释放见 [`ProgressMapping`]。
+    mapping: Option<ProgressMapping>,
 }
 
 impl ProgressCtx {
     /// 没安装进度区时的空实现：写入全部丢弃，备份 / 恢复照常跑。
     /// 进度是附加信息，任何情况下都不该让它变成操作失败的理由。
     fn detached() -> Self {
-        Self { board: None }
+        Self { board: None, mapping: None }
     }
 
     /// # Safety
     ///
     /// `ptr` 必须指向一块至少 [`progress_slots::REGION_SIZE`] 字节、8 字节对齐、
-    /// 且在整个操作期间不被释放或移动的共享内存。
+    /// 长度为 `len` 的 `mmap` 映射。所有权移交本结构，**调用方不要再 `munmap`**。
     ///
-    /// `stages` 是 Kotlin 侧 `SnapshotKind` 的全部 key（顺序不重要，只要唯一）：
-    /// 类型清单只有一份，这里不复制 —— 以后加新的备份类型不用改 Rust。
-    unsafe fn new(ptr: *mut u8, stages: &[&str]) -> Self {
+    /// `stages` 是 Kotlin 侧 `SnapshotKind` 的全部 key（顺序不重要，只要唯一）。
+    unsafe fn new(ptr: *mut u8, len: usize, stages: &[&str]) -> Self {
         Self {
             board: Some(progress_slots::SlotBoard::new(ptr, stages)),
+            mapping: Some(ProgressMapping { addr: ptr as usize, len }),
+        }
+    }
+
+    /// 测试用：借一块堆内存，**不接管所有权**（那块 `Vec` 由测试自己持有）。
+    #[cfg(test)]
+    unsafe fn borrowed(ptr: *mut u8, stages: &[&str]) -> Self {
+        Self {
+            board: Some(progress_slots::SlotBoard::new(ptr, stages)),
+            mapping: None,
         }
     }
 
@@ -3265,6 +3287,56 @@ impl ProgressCtx {
 }
 
 // ==================== rustic 字节进度 ====================
+
+/// 当前进度区的映射。**`Drop` 就是 `munmap`**：撤销绑在所有权上，跟着
+/// [`ProgressCtx`] 走，最后一个 `Arc` 消失时才还地址。
+///
+/// 地址存 `usize` 而不是 `*mut u8`：裸指针不是 `Send`，进 `Arc` 还得补
+/// `unsafe impl`；这里唯一的用法是原样传给 `munmap`。
+struct ProgressMapping {
+    addr: usize,
+    len: usize,
+}
+
+impl Drop for ProgressMapping {
+    fn drop(&mut self) {
+        // SAFETY: 地址与长度来自唯一一次 mmap，Drop 只跑一次。
+        unmap_progress(self.addr, self.len);
+    }
+}
+
+/// `mmap` 一块可读写的共享内存；失败返回 `None`。
+/// 非 unix 只有开发机跑 `cargo test` 会走到，直接判失败（进度区是附加信息）。
+#[cfg(unix)]
+fn map_progress(fd: jint, len: usize) -> Option<*mut u8> {
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    (ptr != libc::MAP_FAILED).then_some(ptr as *mut u8)
+}
+
+#[cfg(not(unix))]
+fn map_progress(_fd: jint, _len: usize) -> Option<*mut u8> {
+    None
+}
+
+/// 还回 [`map_progress`] 建的那块映射。
+#[cfg(unix)]
+fn unmap_progress(addr: usize, len: usize) {
+    unsafe {
+        libc::munmap(addr as *mut c_void, len);
+    }
+}
+
+#[cfg(not(unix))]
+fn unmap_progress(_addr: usize, _len: usize) {}
 
 /// 当前这次 JNI 调用可写的进度端。
 ///
@@ -3743,7 +3815,7 @@ mod tests {
 
         let mut mem = test_region();
         let ptr = mem.as_mut_ptr() as *mut u8;
-        let progress = Arc::new(unsafe { ProgressCtx::new(ptr, &TEST_STAGES) });
+        let progress = Arc::new(unsafe { ProgressCtx::borrowed(ptr, &TEST_STAGES) });
 
         set_current_stage("");
         set_active_progress(progress.clone());
@@ -4253,7 +4325,7 @@ mod tests {
         let mut mem = test_region();
         let ptr = mem.as_mut_ptr() as *mut u8;
         set_current_stage("");
-        set_active_progress(Arc::new(unsafe { ProgressCtx::new(ptr, &TEST_STAGES) }));
+        set_active_progress(Arc::new(unsafe { ProgressCtx::borrowed(ptr, &TEST_STAGES) }));
 
         let result = super::restore_snapshots(&super::RestoreRequest {
             items: vec![super::RestoreItem {
@@ -4355,7 +4427,7 @@ mod tests {
 
         let mut mem = test_region();
         let ptr = mem.as_mut_ptr() as *mut u8;
-        set_active_progress(Arc::new(unsafe { ProgressCtx::new(ptr, &TEST_STAGES) }));
+        set_active_progress(Arc::new(unsafe { ProgressCtx::borrowed(ptr, &TEST_STAGES) }));
         assert!(
             super::active_or_detached_progress().board.is_some(),
             "装完应该有进度端"
@@ -4374,7 +4446,7 @@ mod tests {
     fn slot_carries_error_count() {
         let mut mem = test_region();
         let ptr = mem.as_mut_ptr() as *mut u8;
-        let progress = unsafe { ProgressCtx::new(ptr, &TEST_STAGES) };
+        let progress = unsafe { ProgressCtx::borrowed(ptr, &TEST_STAGES) };
 
         progress.emit_done("data", Some(12), 3);
         let value = slot_json(ptr, "data");
@@ -4395,7 +4467,7 @@ mod tests {
         let ptr = mem.as_mut_ptr() as *mut u8;
 
         set_current_stage("data");
-        set_active_progress(Arc::new(unsafe { ProgressCtx::new(ptr, &TEST_STAGES) }));
+        set_active_progress(Arc::new(unsafe { ProgressCtx::borrowed(ptr, &TEST_STAGES) }));
 
         let progress = BytesProgress::default();
         progress.set_length(1000);

@@ -5,7 +5,6 @@ import com.cc.libackupnext.data.BackupProgress
 import com.cc.libackupnext.service.json.parseJson
 import com.cc.libackupnext.util.AppLog
 import kotlinx.coroutines.delay
-import java.nio.ByteBuffer
 
 /**
  * 备份 / 恢复的进度通道（主进程侧）。
@@ -22,11 +21,6 @@ import java.nio.ByteBuffer
  */
 internal class ProgressChannel private constructor(
     private val memory: SharedMemory,
-    /**
-     * 原始映射。**必须留着强引用**：`MappedByteBuffer` 被 GC 时会 `munmap`，
-     * 而 `reader` 里只是它的 duplicate，不保证撑得住这块映射。
-     */
-    private val mapping: ByteBuffer,
     private val reader: ProgressSlotReader,
 ) {
 
@@ -116,7 +110,9 @@ internal class ProgressChannel private constructor(
                 AppLog.w(TAG, "映射进度区失败，这次没有实时进度")
                 return null
             }
-            return ProgressChannel(memory, buffer, ProgressSlotReader(buffer))
+            // 不再另存 buffer 强引用：映射的根在 [ProgressSlotReader] 的两个 duplicate 上
+            // （共享 memoryRef，Cleaner 就挂在它上面）。只写不读的字段 R8 会直接删掉。
+            return ProgressChannel(memory, ProgressSlotReader(buffer))
         }
     }
 }

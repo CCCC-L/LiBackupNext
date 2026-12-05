@@ -3,6 +3,7 @@ package com.cc.libackupnext.service.root
 import android.content.Context
 import android.os.IBinder
 import android.os.SharedMemory
+import android.os.SharedMemoryHidden
 import android.util.Log
 import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.SnapshotKind
@@ -19,6 +20,7 @@ import com.cc.libackupnext.service.root.sysdata.SystemDataExporter
 import com.cc.libackupnext.service.root.sysdata.SystemDataHandlers
 import com.cc.libackupnext.service.root.sysdata.SystemDataRestorer
 import com.cc.libackupnext.util.AppLog
+import dev.rikka.tools.refine.Refine
 import java.io.File
 import java.nio.ByteBuffer
 
@@ -109,16 +111,20 @@ object RusticServer {
     private external fun nativeRestore(buffer: ByteBuffer): Int
 
     /**
-     * 安装这笔操作的进度区；调用后所有进度都写进这块内存，直到 [nativeClearProgress]。
+     * 安装这笔操作的进度区，直到 [nativeClearProgress]。
      *
-     * @param stages 各格对应的 stage，逗号分隔，**顺序就是格号**。这份清单来自
-     *   [SnapshotKind]，所以以后加新的备份类型不用改 Rust。
-     * @return 0 成功；1 区域太小；2 共享内存不可用。**失败不是错误**：
-     *   调用方按「这次没有实时进度」继续跑，不能让备份因此失败。
+     * 传 fd 而不是 `ByteBuffer`：映射由 Rust 自己 `mmap`、`munmap`。交给
+     * `MappedByteBuffer` 等于把撤销时机交给 GC（1.7.1 的崩溃）。
+     *
+     * @param fd 共享内存 fd。**所有权归调用方**：Rust 只 `mmap`（会持有文件引用），
+     *   返回后即可 close。
+     * @param size 共享内存字节数，不小于进度区布局要求。
+     * @param stages 各格对应的 stage，逗号分隔、**顺序即格号**，来自 [SnapshotKind]。
+     * @return 0 成功；1 区域太小；2 `mmap` 失败。**失败不是错误**：按「没有实时进度」继续跑。
      */
-    private external fun nativeSetProgress(buffer: ByteBuffer, stages: String): Int
+    private external fun nativeSetProgress(fd: Int, size: Int, stages: String): Int
 
-    /** 摘掉进度区（操作结束 / 失败都要调，否则会留一个失效指针）。 */
+    /** 摘掉进度区并释放映射（结束 / 失败都要调）；内部先停写再 `munmap`。 */
     private external fun nativeClearProgress(): Int
 
     /** root 侧编排的步骤状态（恢复的权限 / 系统数据都不是 rustic 干的）。 */
@@ -175,45 +181,30 @@ object RusticServer {
         ): String = runSimpleNative(request, native, nativeError, failText)
 
         /**
-         * 安装这笔操作的进度区，返回「收尾时调一次」的清理动作。
+         * 安装进度区，返回「收尾时调一次」的清理动作。
          *
-         * 进度区由主进程创建、随 AIDL 传进来；这里只映射 + 交给 Rust。
-         * 映射 / 安装失败都只记一条日志并返回 null：这次没有实时进度，但备份照跑 ——
-         * 进度是附加信息，任何情况下都不该变成操作失败的理由。
+         * 这里只把 fd 递给 Rust，不映射：映射和撤销都归 Rust，不能交给 GC
+         * （见 [nativeSetProgress]）。安装失败只记日志，备份照跑。
          */
         private fun installProgress(progress: SharedMemory?, op: String?): (() -> Unit)? {
             if (progress == null) return null
-            val buffer = runCatching { progress.mapReadWrite() }.getOrNull()
-            if (buffer == null) {
-                AppLog.w(TAG, "进度区映射失败，这次没有实时进度", op = op)
-                runCatching { progress.close() }
-                return null
-            }
-            // native 没加载成功 / 区域太小都只降级，不能让备份因此失败
-            val installed = runCatching { nativeSetProgress(buffer, progressStages) }.getOrDefault(-1)
+            val installed = runCatching {
+                // fd 只借给 Rust 的 mmap 用，不 dup、不 close。mmap 后内核自持文件引用，
+                // 所以下面 close() 不影响那边的映射。
+                nativeSetProgress(
+                    Refine.unsafeCast<SharedMemoryHidden>(progress).fd,
+                    progress.size,
+                    progressStages
+                )
+            }.getOrDefault(-1)
             if (installed != 0) {
                 AppLog.w(TAG, "安装进度区失败（code=$installed），这次没有实时进度", op = op)
             }
-            // 映射必须活到操作结束：MappedByteBuffer 是唯一持有这块 mmap 的对象，
-            // 一旦被 GC 就会 munmap，而 Rust 手里还留着它的地址（写进去就是 SIGSEGV）。
-            // 所以在这里存一份强引用，收尾时（nativeClearProgress 之后）再放掉。
-            progressMapping = buffer
             return {
                 runCatching { nativeClearProgress() }
-                progressMapping = null
                 runCatching { progress.close() }
             }
         }
-
-        /**
-         * 当前操作的进度区映射。
-         *
-         * **不能是局部变量**：局部引用一消失，`MappedByteBuffer` 就可能被 GC，
-         * 内核随之 `munmap`，而 `:root` 里的 Rust 还拿着这个地址在写进度
-         * （实测表现为备份跑到一半 root 进程 SIGSEGV，栈落在槽正文的偏移上）。
-         */
-        @Volatile
-        private var progressMapping: ByteBuffer? = null
 
         /**
          * 进度槽要认的 stage 清单，逗号分隔、**顺序即格号**。
