@@ -288,7 +288,15 @@ fun WelcomeScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.TopCenter)
-                            .onSizeChanged { cardSlotHeight = maxOf(cardSlotHeight, it.height) }
+                            // 拖动 pager 时槽位只增不减，卡片收缩不会让 SpaceEvenly 重排；
+                            // 停稳时跟随表单实际高度，否则从远程切回本地会留下空白槽位
+                            .onSizeChanged {
+                                cardSlotHeight = if (cardPager.isScrollInProgress) {
+                                    maxOf(cardSlotHeight, it.height)
+                                } else {
+                                    it.height
+                                }
+                            }
                             .padding(vertical = 12.dp),
                         shape = MaterialTheme.shapes.large,
                         color = cardBackground
