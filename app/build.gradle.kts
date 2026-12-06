@@ -238,6 +238,89 @@ val goCmd: String = System.getenv("GO")?.takeIf { it.isNotBlank() } ?: "go"
 
 val librcloneSrcDir = rootProject.layout.projectDirectory.dir("app/librclone")
 
+/**
+ * rclone v1.76.0 的 SMB 连接池在 DirMove / List 里写了 `defer f.putConnection(&cn, err)`，
+ * defer 参数在注册时求值、err 恒为 nil，坏会话跳过 Echo 检查被塞回池子且复用不探活，
+ * 表现为列目录永久 500。上游 master 已修，v1.76.0 是最新发布版。
+ *
+ * 不能用 `go build -overlay`（Go 禁止替换 GOMODCACHE 下的文件），所以把整个 rclone
+ * 复制到 build 目录、摘掉 backend/smb/smb.go 由补丁文件顶上，再用带 `replace` 的
+ * 替代 go.mod（`-modfile`）编译。
+ */
+val rclonePatchSrc = librcloneSrcDir.file("rclone-patch/smb.go")
+
+/** Go 自己的判断最准；拿不到就按默认布局拼。 */
+val goModCache: String = runCatching {
+    providers.exec {
+        commandLine(goCmd, "env", "GOMODCACHE")
+    }.standardOutput.asText.get().trim()
+}.getOrDefault("").ifEmpty {
+    File(System.getProperty("user.home"), "go/pkg/mod").absolutePath
+}
+
+val rcloneVersion: String = run {
+    val text = providers.fileContents(librcloneSrcDir.file("go.mod")).asText.getOrElse("")
+    Regex("github\\.com/rclone/rclone v(\\S+)").find(text)?.groupValues?.get(1)
+        ?: error("app/librclone/go.mod 里找不到 rclone 版本，补丁副本无法定位")
+}
+
+val rcloneCacheDir = File(goModCache, "github.com/rclone/rclone@v$rcloneVersion")
+val rclonePatchedSrc = layout.buildDirectory.dir("rclone-patched/src")
+
+/** 替代 go.mod：与 app/librclone/go.mod 相同，只多一条指向补丁副本的 replace。 */
+val rcloneAltModFile = layout.buildDirectory.file("rclone-patched/librclone.mod")
+
+/** module cache 为空时（首次 clone / 换机器）先把它拉下来。 */
+val downloadRcloneModule = tasks.register<Exec>("downloadRcloneModule") {
+    group = "build"
+    description = "确保 module cache 里有 rclone $rcloneVersion（补丁副本的来源）"
+
+    workingDir = librcloneSrcDir.asFile
+    inputs.file(librcloneSrcDir.file("go.mod"))
+    outputs.dir(rcloneCacheDir)
+    environment("GOTOOLCHAIN", "auto")
+    environment(
+        "GOPROXY",
+        System.getenv("GOPROXY").takeUnless { it.isNullOrBlank() } ?: "https://goproxy.cn,direct"
+    )
+    commandLine(goCmd, "mod", "download", "github.com/rclone/rclone")
+}
+
+val prepareRcloneSrc = tasks.register<Sync>("prepareRcloneSrc") {
+    group = "build"
+    description = "把 rclone $rcloneVersion 复制到 build 目录并覆盖 SMB 连接池补丁文件"
+
+    from(rcloneCacheDir) {
+        // 摘掉这份，让补丁文件成为唯一来源（不依赖同名覆盖的处理顺序）
+        exclude("backend/smb/smb.go")
+    }
+    from(rclonePatchSrc) { into("backend/smb") }
+    into(rclonePatchedSrc)
+
+    dependsOn(downloadRcloneModule)
+    inputs.file(librcloneSrcDir.file("go.mod"))
+    inputs.file(rclonePatchSrc)
+    outputs.dir(rclonePatchedSrc)
+}
+
+run {
+    // replace 的相对路径按主模块根（app/librclone）解析，绕不到 build 目录，只能写绝对路径。
+    // 这个文件每次配置时重写，机器搬家自然跟上。
+    val patchedDir = rclonePatchedSrc.get().asFile.absolutePath.replace("\\", "/")
+    val modFile = rcloneAltModFile.get().asFile
+    modFile.parentFile.mkdirs()
+    modFile.writeText(
+        librcloneSrcDir.file("go.mod").asFile.readText() +
+            "\n// 本地补丁副本：rclone $rcloneVersion + SMB 连接池的两处 defer 修复（见 backend/smb/smb.go 头部）\n" +
+            "replace github.com/rclone/rclone => $patchedDir\n"
+    )
+    // -modfile 要求配套的 go.sum 叫 <名字>.sum
+    librcloneSrcDir.file("go.sum").asFile.copyTo(
+        modFile.resolveSibling(modFile.nameWithoutExtension + ".sum"),
+        overwrite = true
+    )
+}
+
 /** GOOS=android + c-shared 必须走 NDK 的 clang；Windows 上带 .cmd 后缀。 */
 val librcloneHostTag: String = run {
     val osName = System.getProperty("os.name").orEmpty()
@@ -282,6 +365,7 @@ val librcloneTasks = rustAbis.map { abi ->
         inputs.file(librcloneSrcDir.file("go.mod"))
         inputs.file(librcloneSrcDir.file("go.sum"))
         outputs.file(out)
+        dependsOn(prepareRcloneSrc)
 
         environment("GOTOOLCHAIN", "auto")
         environment(
@@ -299,6 +383,8 @@ val librcloneTasks = rustAbis.map { abi ->
         commandLine(
             goCmd, "build", "-buildmode=c-shared", "-trimpath",
             "-ldflags=-s -w",
+            // 替代 go.mod 把 rclone 指向 build 目录里的补丁副本
+            "-modfile=${rcloneAltModFile.get().asFile.absolutePath}",
             "-o", out.asFile.absolutePath, "."
         )
     }
