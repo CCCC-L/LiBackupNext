@@ -140,6 +140,118 @@ fn android_log_fatal(text: &str) {
     eprint!("{text}");
 }
 
+/// 日志双写：logcat（桌面 stderr）+ `LOG_DIR/rustic.log`，因为部分 ROM 会滤掉第三方 logcat。
+/// `prio` 用 liblog 常量：4 = INFO，5 = WARN。
+fn rust_log(prio: i32, text: &str) {
+    rust_log_platform(prio, text);
+    rust_log_file(prio, text);
+}
+
+#[cfg(target_os = "android")]
+fn rust_log_platform(prio: i32, text: &str) {
+    use std::ffi::{c_char, c_int, CString};
+
+    extern "C" {
+        fn __android_log_print(prio: c_int, tag: *const c_char, fmt: *const c_char, ...) -> c_int;
+    }
+    if let (Ok(tag), Ok(fmt), Ok(msg)) = (
+        CString::new("LiBackupRust"),
+        CString::new("%s"),
+        CString::new(text),
+    ) {
+        unsafe {
+            __android_log_print(prio, tag.as_ptr(), fmt.as_ptr(), msg.as_ptr());
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn rust_log_platform(_prio: i32, text: &str) {
+    eprintln!("{text}");
+}
+
+/// 首次写入时打开并持有；LOG_DIR 未注入则跳过，下一条再试。
+static LOG_FILE: Mutex<Option<fs::File>> = Mutex::new(None);
+
+/// `12-06 17:03:21`，本地时区。logcat 自带时间戳，文件没有。
+#[cfg(unix)]
+fn log_stamp() -> String {
+    // SAFETY: localtime_r 只写传入的 tm。
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return now.to_string();
+        }
+        stamp_of(&tm)
+    }
+}
+
+/// 桌面 `cargo test` 用：Windows 只有 `localtime_s`，参数顺序相反。
+#[cfg(not(unix))]
+fn log_stamp() -> String {
+    // SAFETY: localtime_s 只写传入的 tm。
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_s(&mut tm, &now) != 0 {
+            return now.to_string();
+        }
+        stamp_of(&tm)
+    }
+}
+
+fn stamp_of(tm: &libc::tm) -> String {
+    format!(
+        "{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+/// 0666：`:root` 建的文件是 0644 root:root，主进程截断不了（`clearLogs()` 会静默失败）。
+#[cfg(unix)]
+fn make_log_shared(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o666));
+}
+
+#[cfg(not(unix))]
+fn make_log_shared(_path: &Path) {}
+
+/// 追加一行到 `LOG_DIR/rustic.log`；打不开就静默放弃，日志失败不该影响备份。
+/// 文件名必须以 `.log` 结尾：`LogRetention` 对 `.log` 是截断、其它是删除，
+/// 正在 append 的文件被删掉，写入会静默进黑洞。
+fn rust_log_file(prio: i32, text: &str) {
+    let Some(dir) = LOG_DIR.get() else {
+        return;
+    };
+    let mut guard = match LOG_FILE.lock() {
+        Ok(guard) => guard,
+        // 日志 panic 了也要继续写
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if guard.is_none() {
+        let _ = fs::create_dir_all(dir);
+        let path = Path::new(dir).join("rustic.log");
+        match fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => {
+                make_log_shared(&path);
+                *guard = Some(file);
+            }
+            Err(_) => return,
+        }
+    }
+    if let Some(file) = guard.as_mut() {
+        let level = if prio >= 5 { "W" } else { "I" };
+        // 不 sync：掉电丢最后几行可接受
+        let _ = writeln!(file, "{} {} {text}", log_stamp(), level);
+    }
+}
+
 /// 库加载时安装 panic hook，不改动任何现有 JNI 函数名。
 #[no_mangle]
 pub extern "system" fn JNI_OnLoad(_vm: *mut c_void, _reserved: *mut c_void) -> jint {
@@ -675,7 +787,7 @@ fn init_repo(
 ) -> Result<(), Failure> {
     // 本地路径和 remote:/rest:/opendal: 走同一个工厂，不再用文件系统判断仓库是否存在。
     // 建库要写 config / key，远端首次建目录可能慢，按重档给预算。
-    let backends = repository_backends(path, &with_budget(options, Budget::Bulk))?;
+    let backends = repository_backends(path, &with_budget(options, Budget::Bulk), Budget::Bulk)?;
     let repo_opts = repo_options();
     let credentials = Credentials::password(password);
 
@@ -724,7 +836,7 @@ fn repo_layout(path: &str, options: &BTreeMap<String, String>) -> Result<RepoLay
     // 200 + 空列表，keys/data/index/snapshots 的「列成功 = 存在」全是假阳性，
     // 空目录会被判成缺件。config 在 = 完整仓库，不在 = 空目录（建不建库由主进程定）。
     // 只是读一个 config，算快操作
-    let backends = repository_backends(path, &with_budget(options, Budget::Fast))?;
+    let backends = repository_backends(path, &with_budget(options, Budget::Fast), Budget::Fast)?;
     let repository =
         Repository::new(&repo_options(), &backends).map_err(|e| describe_error(&e))?;
 
@@ -941,11 +1053,86 @@ fn cancelled_error() -> Box<rustic_core::RusticError> {
     )
 }
 
-/// 远程仓库后端的包装层：传输层错误一出现就写 `interrupted` 帧并置 `cancel`，
-/// 让后续读写立刻失败、archiver 快速收尾，不必等源字节读满。
-/// 只提供机制，不做业务判定 —— 什么算断连由 `classify_error` 决定。
+/// 重试节奏，照 restic 的 `internal/backend/retry`：1s 起、翻倍、单次封顶，只按总时长约束。
+/// 预算比 restic 小一个量级 —— 备份期间目标应用被 SIGSTOP 冻结，等太久等于把它冻几分钟。
+#[derive(Clone, Copy)]
+struct RetryPolicy {
+    initial: Duration,
+    max_delay: Duration,
+    budget: Duration,
+}
+
+impl RetryPolicy {
+    /// 快档：列快照 / 改备注 / 删快照，界面等着结果。
+    /// 15s：实测那次「同一连接连续报错、8 秒自愈」的抖动，10s 预算在第 7 秒就放弃了。
+    const FAST: Self = Self {
+        initial: Duration::from_secs(1),
+        max_delay: Duration::from_secs(4),
+        budget: Duration::from_secs(15),
+    };
+
+    /// 重档：备份 / 恢复 / prune（一次传 32MB 的 pack）。
+    const BULK: Self = Self {
+        initial: Duration::from_secs(1),
+        max_delay: Duration::from_secs(30),
+        budget: Duration::from_secs(120),
+    };
+
+    fn of(budget: Budget) -> Self {
+        match budget {
+            Budget::Fast => Self::FAST,
+            Budget::Bulk => Self::BULK,
+        }
+    }
+}
+
+/// 值不值得重试：只有永久错误不重试。4xx 判永久（401/403 要改凭据、404 是缺件），
+/// 5xx 和无状态码（拒连 / 超时 / 中途断开）可重试。
+///
+/// 重试很可能打在同一条连接上：rclone 的 smb 后端出错后会把连接放回池子，
+/// `mountShare` 对同名 share 不探活。share 级瞬时错误只能靠预算熬。
+fn retryable(error: &rustic_core::RusticError) -> bool {
+    // 密码错、解密后校验不一致：重试一万次也一样
+    if error.is_incorrect_password() || error.is_code("C003") {
+        return false;
+    }
+
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = cause {
+        if let Some(http) = current.downcast_ref::<reqwest::Error>() {
+            return match http.status().map(|status| status.as_u16()) {
+                Some(code) => !(400..500).contains(&code),
+                None => true,
+            };
+        }
+        if let Some(io) = current.downcast_ref::<std::io::Error>() {
+            // 磁盘满 / 文件不存在：等多久都不会变
+            if io.raw_os_error() == Some(28) || io.to_string().contains("No space left on device")
+            {
+                return false;
+            }
+            return io.kind() != std::io::ErrorKind::NotFound;
+        }
+        cause = current.source();
+    }
+
+    // source 链里取不到类型时按文本兜底，只认特征明显的写法
+    let text = error.to_string();
+    if text.contains("status client error") {
+        return false;
+    }
+    text.contains("status server error") || text.contains("error sending request for url")
+}
+
+/// 远程后端的重试层 + 收尾层。
+///
+/// 重试放在这里：rustic 自带的 `retry` 在 `RestBackend` 内部，用尽才交出错误，
+/// 外层没机会决定节奏 —— 所以 `with_budget` 把它的 `retry` 设成 0。写操作重试
+/// 要整包重发（`content.clone()`）。
+/// 传输层真断时仍写 `interrupted` 帧 + 置 `cancel`，只是时机挪到「重试用尽」。
 struct ErrorReportingBackend {
     inner: Arc<dyn WriteBackend>,
+    policy: RetryPolicy,
     /// 已经报过断连。并发的在途请求可能同时失败，只有第一个写帧。
     reported: AtomicBool,
     /// 报过之后所有读写直接失败，让 archiver 快速收尾。
@@ -953,9 +1140,10 @@ struct ErrorReportingBackend {
 }
 
 impl ErrorReportingBackend {
-    fn new(inner: Arc<dyn WriteBackend>) -> Self {
+    fn new(inner: Arc<dyn WriteBackend>, policy: RetryPolicy) -> Self {
         Self {
             inner,
+            policy,
             reported: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
         }
@@ -963,6 +1151,54 @@ impl ErrorReportingBackend {
 
     fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// 一次操作 + 重试，所有读写都从这里过。`what` 只进日志；
+    /// `op` 必须能独立重跑（写操作靠 clone 重发整包）。
+    fn run<T>(
+        &self,
+        what: &str,
+        mut op: impl FnMut() -> rustic_core::RusticResult<T>,
+    ) -> rustic_core::RusticResult<T> {
+        if self.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        let started = Instant::now();
+        let mut delay = self.policy.initial;
+        let mut attempt = 0u32;
+        loop {
+            match op() {
+                Ok(value) => {
+                    if attempt > 0 {
+                        rust_log(4, &format!("[retry] {what} 第 {attempt} 次重试后成功"));
+                    }
+                    return Ok(value);
+                }
+                Err(error) => {
+                    // 别的线程已判断连，这一笔不再等
+                    if self.is_cancelled() {
+                        return Err(error);
+                    }
+                    // 永久错误，或预算不够再等一轮
+                    if !retryable(&error) || started.elapsed() + delay > self.policy.budget {
+                        self.report(&error);
+                        return Err(error);
+                    }
+                    attempt += 1;
+                    rust_log(
+                        5,
+                        &format!(
+                            "[retry] {what} 失败（{:.1}s 后第 {attempt} 次重试，已等 {:.1}s）：{}",
+                            delay.as_secs_f32(),
+                            started.elapsed().as_secs_f32(),
+                            error
+                        ),
+                    );
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(self.policy.max_delay);
+                }
+            }
+        }
     }
 
     /// 认不出来的错误（密码错 / 数据损坏 / 磁盘满）不上报、不取消：它们是正常失败。
@@ -984,13 +1220,6 @@ impl ErrorReportingBackend {
         }
         self.cancel.store(true, Ordering::SeqCst);
     }
-
-    fn observe<T>(&self, result: rustic_core::RusticResult<T>) -> rustic_core::RusticResult<T> {
-        if let Err(error) = &result {
-            self.report(error);
-        }
-        result
-    }
 }
 
 impl ReadBackend for ErrorReportingBackend {
@@ -1002,10 +1231,7 @@ impl ReadBackend for ErrorReportingBackend {
         &self,
         tpe: FileType,
     ) -> rustic_core::RusticResult<Vec<(Id, u32)>> {
-        if self.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        self.observe(self.inner.list_with_size(tpe))
+        self.run("list_with_size", || self.inner.list_with_size(tpe))
     }
 
     fn read_full(
@@ -1013,10 +1239,7 @@ impl ReadBackend for ErrorReportingBackend {
         tpe: FileType,
         id: &Id,
     ) -> rustic_core::RusticResult<Bytes> {
-        if self.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        self.observe(self.inner.read_full(tpe, id))
+        self.run("read_full", || self.inner.read_full(tpe, id))
     }
 
     fn read_partial(
@@ -1027,10 +1250,9 @@ impl ReadBackend for ErrorReportingBackend {
         offset: u32,
         length: u32,
     ) -> rustic_core::RusticResult<Bytes> {
-        if self.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        self.observe(self.inner.read_partial(tpe, id, cacheable, offset, length))
+        self.run("read_partial", || {
+            self.inner.read_partial(tpe, id, cacheable, offset, length)
+        })
     }
 
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
@@ -1038,10 +1260,7 @@ impl ReadBackend for ErrorReportingBackend {
     }
 
     fn list(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<Id>> {
-        if self.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        self.observe(self.inner.list(tpe))
+        self.run("list", || self.inner.list(tpe))
     }
 
     fn needs_warm_up(&self) -> bool {
@@ -1053,19 +1272,13 @@ impl ReadBackend for ErrorReportingBackend {
         tpe: FileType,
         id: &Id,
     ) -> rustic_core::RusticResult<()> {
-        if self.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        self.observe(self.inner.warm_up(tpe, id))
+        self.run("warm_up", || self.inner.warm_up(tpe, id))
     }
 }
 
 impl WriteBackend for ErrorReportingBackend {
     fn create(&self) -> rustic_core::RusticResult<()> {
-        if self.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        self.observe(self.inner.create())
+        self.run("create", || self.inner.create())
     }
 
     fn write_bytes(
@@ -1075,10 +1288,10 @@ impl WriteBackend for ErrorReportingBackend {
         cacheable: bool,
         content: BytesList,
     ) -> rustic_core::RusticResult<()> {
-        if self.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        self.observe(self.inner.write_bytes(tpe, id, cacheable, content))
+        // clone 只复制分段指针，不复制数据；重试时重走同样的分段（等价 restic 的 rd.Rewind()）。
+        self.run("write_bytes", || {
+            self.inner.write_bytes(tpe, id, cacheable, content.clone())
+        })
     }
 
     fn remove(
@@ -1087,10 +1300,7 @@ impl WriteBackend for ErrorReportingBackend {
         id: &Id,
         cacheable: bool,
     ) -> rustic_core::RusticResult<()> {
-        if self.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        self.observe(self.inner.remove(tpe, id, cacheable))
+        self.run("remove", || self.inner.remove(tpe, id, cacheable))
     }
 }
 
@@ -1269,6 +1479,7 @@ fn io_error_with(
 fn repository_backends(
     location: &str,
     options: &BTreeMap<String, String>,
+    budget: Budget,
 ) -> Result<RepositoryBackends, Failure> {
     let mut effective = location.to_string();
     let mut backend_options = options.clone();
@@ -1299,7 +1510,10 @@ fn repository_backends(
     // 只有远程仓库需要「错误一产生就送达」：本地仓库没有连接可断，
     // 包一层只是多一次间接调用。repo_hot 原样透传，不改写冷热分层语义。
     if location.starts_with("remote:") {
-        let wrapped = Arc::new(ErrorReportingBackend::new(backends.repository()));
+        let wrapped = Arc::new(ErrorReportingBackend::new(
+            backends.repository(),
+            RetryPolicy::of(budget),
+        ));
         Ok(RepositoryBackends::new(wrapped, backends.repo_hot()))
     } else {
         Ok(backends)
@@ -1308,7 +1522,7 @@ fn repository_backends(
 
 /// 远程操作的超时档位。每一档只有一个判定者：快档由 rustic 的
 /// `http-read-timeout` 判；重档由 rclone 的 `Timeout` 判，这里只是比它长的保险丝。
-/// 重档还会整包重试 2 次，让短抖动有机会接上。
+/// 这一档同时决定 [RetryPolicy]：重档 120s 让 SMB 抖动自己过去，快档 15s。
 #[derive(Clone, Copy)]
 enum Budget {
     /// 列快照 / 改备注 / 删快照。
@@ -1327,13 +1541,10 @@ impl Budget {
         }
     }
 
-    /// 整包重试次数。只有重档给 —— 每次重试都要重传整个 32MB 的 pack；
-    /// 快档给了会把「10s 出结论」拖成 30s。
+    /// 恒为 0：重试统一由 [ErrorReportingBackend::run] 负责，两层都开会把退避叠成
+    /// 1+2+3×3 秒这种说不清的账。
     fn retry(self) -> &'static str {
-        match self {
-            Budget::Fast => "0",
-            Budget::Bulk => "2",
-        }
+        "0"
     }
 }
 
@@ -1361,7 +1572,8 @@ fn open_repo(
     config: &RepoConfig,
     budget: Budget,
 ) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
-    let backends = repository_backends(&config.path, &with_budget(&config.options, budget))?;
+    let backends =
+        repository_backends(&config.path, &with_budget(&config.options, budget), budget)?;
 
     Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)
         .map_err(|e| describe_error(&e))?
@@ -1515,8 +1727,11 @@ fn open_backup_repo_cached(
             format!("{}\0batch\0{batch}", repo_key(&config))
         }
         _ => {
-            let backends =
-                repository_backends(&config.path, &with_budget(&config.options, Budget::Bulk))?;
+            let backends = repository_backends(
+                &config.path,
+                &with_budget(&config.options, Budget::Bulk),
+                Budget::Bulk,
+            )?;
             let repository =
                 Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)
                     .map_err(|e| describe_error(&e))?;
@@ -1544,7 +1759,11 @@ fn open_backup_repo_cached(
         *guard = None;
     }
 
-    let backends = repository_backends(&config.path, &with_budget(&config.options, Budget::Bulk))?;
+    let backends = repository_backends(
+        &config.path,
+        &with_budget(&config.options, Budget::Bulk),
+        Budget::Bulk,
+    )?;
     let repository = Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)
         .map_err(|e| describe_error(&e))?;
 
@@ -3961,7 +4180,8 @@ mod tests {
         backup_repo(&request, progress).expect("backup 应该成功");
 
         // 用仓库 API 读回快照，确认两个源目录的内容都进去了
-        let backends = super::repository_backends(&repo, &Default::default()).unwrap();
+        let backends =
+            super::repository_backends(&repo, &Default::default(), super::Budget::Fast).unwrap();
         let mut options = rustic_core::RepositoryOptions::default();
         options.no_cache = true;
         let opened = rustic_core::Repository::new(&options, &backends)

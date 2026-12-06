@@ -100,11 +100,10 @@ internal class RemoteCallHandler(
     }
 
     /**
-     * 断连收尾：日志 + 让下次重新注入凭据。
+     * 断连收尾：日志 + 标脏凭据，下一笔会重新 `ensureServe`。
      *
-     * **不停 serve**：它是无状态的，rclone 每个请求自己建连；停了反而让下一笔操作
-     * 去等 `serve/start` 的冷启动（远端不可达时要 10s 才失败），把一次网络抖动
-     * 放大成每一笔都慢。配置变化由 `ensureServe` 的 key 比对自动换新。
+     * 不停 serve：URL 绑着 rclone 的 fs，5xx 往往是那条会话坏了；而缓存 key 是
+     * 「仓库路径 + 凭据代数」、断连不改它，重开拿回同一个 URL，白付一次冷启动。
      */
     private fun wrapInterrupted(
         message: String,

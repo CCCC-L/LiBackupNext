@@ -29,7 +29,7 @@ enum class FailureReason(val wire: String, val text: String) {
     /** 数据校验失败 */
     CORRUPT_DATA("corrupt_data", "备份数据已损坏");
 
-    /** 断连类：远程仓库遇到它们要停 serve、批量停批；其余原因跟网络无关。 */
+    /** 传输层断连：批量备份要停批，不能当成「这个应用坏了」继续跑。 */
     val isTransport: Boolean get() = this in TRANSPORT
 
     companion object {
