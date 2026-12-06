@@ -351,6 +351,7 @@ type InitializeFn = unsafe extern "C" fn();
 type RpcFn = unsafe extern "C" fn(*const c_char, *const c_char) -> RpcResult;
 type FreeStringFn = unsafe extern "C" fn(*mut c_char);
 type ObscureFn = unsafe extern "C" fn(*const c_char) -> *mut c_char;
+type SetLogFileFn = unsafe extern "C" fn(*const c_char);
 
 struct Api {
     rpc: RpcFn,
@@ -397,7 +398,16 @@ fn ensure_loaded(path: &str) -> Result<(), String> {
         let rpc: RpcFn = symbol(handle, "RcloneRPC")?;
         let free_string: FreeStringFn = symbol(handle, "RcloneFreeString")?;
         let obscure: ObscureFn = symbol(handle, "RcloneObscure")?;
+        // 可选符号：.so 比本库旧时只是少一份日志，别让远程能力整体起不来
+        let set_log_file: Option<SetLogFileFn> = symbol(handle, "RcloneSetLogFile").ok();
         initialize();
+        // initialize 之后、第一次远程操作之前
+        if let (Some(set_log_file), Some(dir)) = (set_log_file, LOG_DIR.get()) {
+            let path = std::path::Path::new(dir).join("rclone.log");
+            if let Ok(cpath) = CString::new(path.to_string_lossy().to_string()) {
+                set_log_file(cpath.as_ptr());
+            }
+        }
         // 不 dlclose：Go 的 GC/后台线程不支持卸载，句柄随进程一起退出即可
         let _ = API.set(Api {
             rpc,
