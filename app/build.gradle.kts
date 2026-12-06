@@ -296,6 +296,9 @@ val prepareRcloneSrc = tasks.register<Sync>("prepareRcloneSrc") {
     from(rclonePatchSrc) { into("backend/smb") }
     into(rclonePatchedSrc)
 
+    filePermissions { unix("rw-r--r--") }
+    dirPermissions { unix("rwxr-xr-x") }
+
     dependsOn(downloadRcloneModule)
     inputs.file(librcloneSrcDir.file("go.mod"))
     inputs.file(rclonePatchSrc)
