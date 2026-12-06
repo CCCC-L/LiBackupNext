@@ -73,8 +73,11 @@ where
         I: Iterator,
     {
         let num_threads = Self::num_threads(self.num_threads);
-        // 本地补丁：在飞窗口由 num_threads*2 放到 256，理由同 readahead（同步次数降一个数量级）。
-        let buffer_size = cmp::max(1, self.buffer_size.unwrap_or(256));
+        // 本地补丁：在飞窗口由 num_threads*2 改为调用方指定的默认值（见 lib.rs 的 `set_defaults`）。
+        //
+        // 这一项只出现在 rustic 的压缩环节，元素是切好的块（512KB–8MB），窗口开多大都只吃
+        // 块流内存。实测本地把 readahead 降下来后这个数不能跟着降：2/32 是 25s，256 回到 21s 级。
+        let buffer_size = cmp::max(1, self.buffer_size.unwrap_or_else(crate::default_window));
 
         // Note: we have enough capacity on both ends to hold all items
         // in progress, though the actual amount of items in flight is controlled

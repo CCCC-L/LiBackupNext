@@ -22,5 +22,9 @@ reqwest = { version = "0.13.2", default-features = false }
 # ErrorReportingBackend 实现 ReadBackend 时要用 bytes::Bytes；rustic_core 已经依赖它，
 # 这里只是显式声明，Cargo 会复用同一份版本。
 bytes = "1"
+# 只为在打开仓库前切换 pariter 的在飞窗口默认值（见 `repository_backends`）。
+# 版本必须与 rustic_core 0.14 要求的完全一致（0.6.0），否则会编出第二份 crate，
+# `set_defaults` 落不到 rustic 内部的流水线上，静默失效。
+pariter = "0.6.0"
 libc = "0.2"
 jiff = "0.2"

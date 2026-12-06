@@ -41,13 +41,14 @@ where
     where
         I: Iterator,
     {
-        // 本地补丁：默认缓冲 0 → 256。
+        // 本地补丁：默认缓冲由调用方按后端地点指定（见 lib.rs 的 `set_defaults`）。
         //
-        // 0 是「握手通道」：生产者和消费者必须同时在场才能交接一个元素。rustic 的打包链上
-        // 挂了四个 readahead，于是「读文件 → 压缩 → 拼包」被锁成逐项传递。真机 profiler 显示
-        // off-cpu 87% 停在 futex、内核态占总 CPU 34%、8 个压缩 worker 只有 3 路在跑。
-        // 实测：默认 0 时全量备份微信 27.0s，改 256 后 20.3s。
-        let buffer_size = self.buffer_size.unwrap_or(256);
+        // 上游默认 0 是「握手通道」：生产者和消费者必须同时在场才能交接一个元素。rustic 的
+        // 打包链上挂了四个，于是「读文件 → 压缩 → 拼包」被锁成逐项传递（真机 profiler：
+        // off-cpu 87% 停在 futex，8 个压缩 worker 只有 3 路在跑）。本地深窗口实测 27.0s → 20.3s。
+        //
+        // 不能写死：同一个默认值也作用在包流上，256 个包就是十几 GB。
+        let buffer_size = self.buffer_size.unwrap_or_else(crate::default_readahead);
 
         let (tx, rx) = crossbeam_channel::bounded(buffer_size);
         (

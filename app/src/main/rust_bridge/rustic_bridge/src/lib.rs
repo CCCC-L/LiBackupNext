@@ -1471,6 +1471,26 @@ fn io_error_with(
     .attach_context("path", path.display().to_string())
 }
 
+// ==================== pariter 在飞窗口 ====================
+//
+// 窗口按**元素个数**算，同一个默认值同时作用于块流（元素约 1MB）和包流（元素是一整个包，
+// 32–45MB，见 rustic_core `blob/packer.rs` 的 `Actor`）。256 在块流上只是几百 MB 的上限，
+// 在包流上却是十几 GB —— 远程上传慢时缓冲必定被填满，表现就是「整份备份先读进内存，
+// 再随上传逐个释放」。本地写盘跟得上，深窗口换的是吞吐，所以只能按地点分开给。
+
+/// 本地仓库：读盘和写盘同量级，深窗口把上游读文件的等待藏在并发里。
+const LOCAL_READAHEAD: usize = 256;
+const LOCAL_WINDOW: usize = 256;
+
+/// 远程仓库：块流排 32 条喂满 8 路压缩，包流不预取。
+///
+/// 包流在飞个数由 `Actor` 的三段 `readahead_scoped` 决定，恒为 `2R + 5`：每段 `bounded(R)`，
+/// worker 阻塞在 send 时还压着一个，再加上正在算 PackId 和正在上传的各一个。上传是瓶颈
+/// 而打包远快于它，队列必定填满并全程保持满，所以 R 给 0，剩下 5 个包是这条链的下限。
+/// `REMOTE_WINDOW` 管不到包流，它只作用于压缩那段的 `parallel_map`（元素是分块）。
+const REMOTE_READAHEAD: usize = 0;
+const REMOTE_WINDOW: usize = 32;
+
 /// 交给 rustic_backend 现成的 RestBackend。自定义 option 不会透传给后端。
 /// 本地路径走 [LocalWriteBackend]，其余前缀（rest: / opendal:）照旧由 rustic_backend 分派。
 ///
@@ -1481,6 +1501,13 @@ fn repository_backends(
     options: &BTreeMap<String, String>,
     budget: Budget,
 ) -> Result<RepositoryBackends, Failure> {
+    // 必须在流水线构造前设置（窗口在构造时被读走）；这里是唯一同时知道本地/远程的地方。
+    let remote = location.starts_with("remote:");
+    pariter::set_defaults(
+        if remote { REMOTE_READAHEAD } else { LOCAL_READAHEAD },
+        if remote { REMOTE_WINDOW } else { LOCAL_WINDOW },
+    );
+
     let mut effective = location.to_string();
     let mut backend_options = options.clone();
 

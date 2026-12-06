@@ -1,8 +1,38 @@
 #![doc = include_str!("../README.md")]
 use std::sync::{
-    atomic::{AtomicBool, Ordering::SeqCst},
+    atomic::{AtomicBool, AtomicUsize, Ordering, Ordering::SeqCst},
     Arc,
 };
+
+// ==================== 在飞窗口的默认值 ====================
+//
+// 两个值都按**元素个数**算，同一个数字在不同流水线上代价差很远：rustic 把它们同时用在
+// 块流（元素约 1MB）和包流（元素是整包，32–45MB）上，256 在块流上只是几百 MB，在包流上
+// 却是十几 GB。所以默认值交给调用方按后端地点指定（rustic_bridge 打开仓库前调
+// [`set_defaults`]），没人调用时保持上游的激进默认 256。
+
+/// [`Readahead`] 的默认在飞窗口（元素个数）。
+static READAHEAD_DEFAULT: AtomicUsize = AtomicUsize::new(256);
+
+/// [`ParallelMap`] 的默认在飞窗口（元素个数）。
+static WINDOW_DEFAULT: AtomicUsize = AtomicUsize::new(256);
+
+/// 设置两个流水线的默认在飞窗口（元素个数）。
+///
+/// 只影响**之后构造**的流水线：窗口大小在 [`ReadaheadBuilder::with`] /
+/// [`ParallelMapBuilder::with`] 时被读走，已经在跑的那条不会被改。
+pub fn set_defaults(readahead: usize, window: usize) {
+    READAHEAD_DEFAULT.store(readahead, Ordering::Relaxed);
+    WINDOW_DEFAULT.store(window, Ordering::Relaxed);
+}
+
+pub(crate) fn default_readahead() -> usize {
+    READAHEAD_DEFAULT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn default_window() -> usize {
+    WINDOW_DEFAULT.load(Ordering::Relaxed)
+}
 
 mod parallel_map;
 pub use self::parallel_map::{ParallelMap, ParallelMapBuilder};
