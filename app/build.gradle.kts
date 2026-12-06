@@ -277,7 +277,6 @@ val downloadRcloneModule = tasks.register<Exec>("downloadRcloneModule") {
 
     workingDir = librcloneSrcDir.asFile
     inputs.file(librcloneSrcDir.file("go.mod"))
-    outputs.dir(rcloneCacheDir)
     environment("GOTOOLCHAIN", "auto")
     environment(
         "GOPROXY",
@@ -300,6 +299,7 @@ val prepareRcloneSrc = tasks.register<Sync>("prepareRcloneSrc") {
     dependsOn(downloadRcloneModule)
     inputs.file(librcloneSrcDir.file("go.mod"))
     inputs.file(rclonePatchSrc)
+    inputs.file(File(rcloneCacheDir, "go.mod"))
     outputs.dir(rclonePatchedSrc)
 }
 
