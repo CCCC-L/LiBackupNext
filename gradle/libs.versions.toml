@@ -15,10 +15,8 @@ material3-alpha = "1.5.0-alpha27"
 materialKolor = "5.0.1"
 
 libsu = "6.0.0"
-parcelablelist = "2.0.1"
 hiddenApi = "4.4.0"
 appcompat = "1.6.1"
-material = "1.10.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -49,8 +47,6 @@ hiddenApi-annotation = { group = "dev.rikka.tools.refine", name = "annotation", 
 hiddenApi-annotation-processor = { group = "dev.rikka.tools.refine", name = "annotation-processor", version.ref = "hiddenApi" }
 hiddenApi-runtime = { group = "dev.rikka.tools.refine", name = "runtime", version.ref = "hiddenApi" }
 androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
-material = { group = "com.google.android.material", name = "material", version.ref = "material" }
-rikkax-parcelablelist = { module = "dev.rikka.rikkax.parcelablelist:parcelablelist", version.ref = "parcelablelist" }
 
 # core / json 必须同版本：其他依赖会传递带入 kotlinx-serialization-core，
 # 用 BOM 统一，避免 json 1.9.0 配上 core 1.11.0 的运行时 NoSuchMethodError

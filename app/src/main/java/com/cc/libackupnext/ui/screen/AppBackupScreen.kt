@@ -70,6 +70,7 @@ import com.cc.libackupnext.ui.component.AppListContainer
 import com.cc.libackupnext.ui.component.ConfirmActionDialog
 import com.cc.libackupnext.ui.component.TagChip
 import com.cc.libackupnext.ui.component.countText
+import com.cc.libackupnext.ui.component.rememberDoubleClickGuard
 import com.cc.libackupnext.ui.di.LocalBackupUseCase
 import com.cc.libackupnext.ui.di.LocalDeviceGateway
 import com.cc.libackupnext.ui.di.LocalOperationPlanner
@@ -81,7 +82,6 @@ import com.cc.libackupnext.ui.dialog.BackupHelpDialog
 import com.cc.libackupnext.ui.dialog.BackupProgressDialog
 import com.cc.libackupnext.ui.dialog.EditTagsDialog
 import com.cc.libackupnext.ui.dialog.ProgressSection
-import com.cc.libackupnext.ui.dialog.rememberDoubleClickGuard
 import com.cc.libackupnext.ui.screen.detail.BackupEntryRow
 import com.cc.libackupnext.ui.screen.detail.BackupManageDialog
 import com.cc.libackupnext.ui.screen.detail.BackupOptionsDialog
@@ -1137,63 +1137,52 @@ private fun launchApp(context: Context, app: AppInfo) {
     }
 }
 
-/** 打开系统的 Wi-Fi 设置页。 */
-private fun openWifiSettings(context: Context) {
-    val intent = Intent(Settings.ACTION_WIFI_SETTINGS)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    runCatching { context.startActivity(intent) }
-        .onFailure { AppLog.toastOnMain("打开 Wi-Fi 设置失败") }
+/** 起一个 Activity；失败就 toast 一句 [failText]（统一带 NEW_TASK，页面之外也能起）。 */
+private fun startActivityOrToast(context: Context, intent: Intent, failText: String) {
+    runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        .onFailure { AppLog.toastOnMain(failText) }
 }
 
-/** 打开联系人应用 */
+/** 打开系统的 Wi-Fi 设置页。 */
+private fun openWifiSettings(context: Context) {
+    startActivityOrToast(context, Intent(Settings.ACTION_WIFI_SETTINGS), "打开 Wi-Fi 设置失败")
+}
+
+/** 打开联系人应用。 */
 private fun openContacts(context: Context) {
-    runCatching {
-        context.startActivity(
-            Intent(Intent.ACTION_VIEW, ContactsContract.Contacts.CONTENT_URI)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }.onFailure {
-        AppLog.toastOnMain("${ItemAction.OPEN_CONTACTS.title} 失败")
-    }
+    startActivityOrToast(
+        context,
+        Intent(Intent.ACTION_VIEW, ContactsContract.Contacts.CONTENT_URI),
+        "${ItemAction.OPEN_CONTACTS.title} 失败"
+    )
 }
 
 /** 打开通话记录。 */
 private fun openCallLog(context: Context) {
-    runCatching {
-        context.startActivity(
-            Intent(Intent.ACTION_VIEW, CallLog.Calls.CONTENT_URI)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }.onFailure {
-        AppLog.toastOnMain("${ItemAction.OPEN_CALL_LOG.title} 失败")
-    }
+    startActivityOrToast(
+        context,
+        Intent(Intent.ACTION_VIEW, CallLog.Calls.CONTENT_URI),
+        "${ItemAction.OPEN_CALL_LOG.title} 失败"
+    )
 }
 
-/** 打开默认短信应用。*/
+/** 打开默认短信应用。 */
 private fun openSms(context: Context) {
-    runCatching {
-        context.startActivity(
-            Intent(Intent.ACTION_MAIN)
-                .addCategory(Intent.CATEGORY_APP_MESSAGING)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }.onFailure {
-        AppLog.toastOnMain("${ItemAction.OPEN_MESSAGING.title} 失败")
-    }
+    startActivityOrToast(
+        context,
+        Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MESSAGING),
+        "${ItemAction.OPEN_MESSAGING.title} 失败"
+    )
 }
 
 private fun openAppSettings(context: Context, app: AppInfo) {
     val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
         data = Uri.fromParts("package", app.packageName, null)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (app.userId != 0) {
             putExtra("android.intent.extra.user_handle", app.userId)
         }
     }
-    runCatching { context.startActivity(intent) }
-        .onFailure {
-            AppLog.toastOnMain("打开系统设置失败")
-        }
+    startActivityOrToast(context, intent, "打开系统设置失败")
 }
 
 /**

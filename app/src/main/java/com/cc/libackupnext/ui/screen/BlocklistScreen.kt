@@ -6,8 +6,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -116,7 +116,7 @@ fun BlocklistScreen(
                 showSortMenu = false,
                 // 中间按钮在这里不是排序，是帮助
                 showMiddleButton = true,
-                middleIcon = Icons.Outlined.HelpOutline,
+                middleIcon = Icons.AutoMirrored.Outlined.HelpOutline,
                 onMiddleClick = { showHelp = true },
                 moreMenuContent = { onDismiss ->
                     DropdownMenuItem(

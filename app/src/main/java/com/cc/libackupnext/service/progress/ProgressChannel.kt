@@ -64,18 +64,6 @@ internal class ProgressChannel private constructor(
         }
     }
 
-    /**
-     * 所有已知 stage 的当前状态（`stage -> state`），用来判断「哪些步骤已经做完」。
-     *
-     * 只在 root 服务意外死掉、需要补做时用：槽是主进程建的内存，root 死了内容还在，
-     * 所以能准确知道断在哪一步。
-     */
-    fun stageStates(): Map<String, String> =
-        reader.readAll().mapNotNull { body ->
-            runCatching { body.json.parseJson<BackupProgress>() }.getOrNull()
-                ?.let { it.stage to it.state }
-        }.toMap()
-
     fun close() {
         runCatching { memory.close() }
     }

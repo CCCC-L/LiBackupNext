@@ -204,7 +204,4 @@ object TargetSpecs {
 
     /** 全部已注册的 spec，供一致性测试遍历。 */
     fun specs(): List<TargetSpec> = all
-
-    /** 所有用到的图标语义名，供 UI 侧校验图标表是否齐全。 */
-    fun iconKeys(): Set<String> = all.mapTo(LinkedHashSet()) { it.iconKey }
 }

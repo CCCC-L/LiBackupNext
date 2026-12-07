@@ -1,6 +1,5 @@
 package android.content.pm;
 
-import android.content.IntentSender;
 import android.graphics.drawable.Drawable;
 import android.os.UserHandle;
 import dev.rikka.tools.refine.RefineAs;
@@ -17,25 +16,7 @@ public class PackageManagerHidden {
     throw new RuntimeException("Stub!");
   }
 
-  public CharSequence getApplicationLabel(ApplicationInfo info) {
-    throw new RuntimeException("Stub!");
-  }
-
   public Drawable getApplicationIcon(ApplicationInfo info) {
-    throw new RuntimeException("Stub!");
-  }
-
-  /**
-   * 启用/禁用（冻结/解冻）指定用户下的应用。
-   * newState 取值：COMPONENT_ENABLED_STATE_DISABLED / COMPONENT_ENABLED_STATE_DEFAULT。
-   */
-  public void setApplicationEnabledSetting(String packageName, int newState, int flags, int userId) {
-    throw new RuntimeException("Stub!");
-  }
-
-  /** 给指定用户启用已安装的应用（等价 pm install-existing --user）。 */
-  public int installExistingPackageAsUser(String packageName, int userId, int installFlags,
-      int installReason, IntentSender intentSender) {
     throw new RuntimeException("Stub!");
   }
 

@@ -33,6 +33,7 @@ import com.cc.libackupnext.data.SavedRepo
 import com.cc.libackupnext.ui.component.AppDialogTitleStyle
 import com.cc.libackupnext.ui.component.AppSurfaceDialog
 import com.cc.libackupnext.ui.component.LoadingRow
+import com.cc.libackupnext.ui.component.rememberDoubleClickGuard
 import com.cc.libackupnext.ui.di.LocalRepoAdmin
 import com.cc.libackupnext.ui.di.LocalRepoDisplay
 import com.cc.libackupnext.ui.form.RepoSetupForm

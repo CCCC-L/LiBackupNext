@@ -110,10 +110,6 @@ val openSourceGroups: List<OpenSourceGroup> = listOf(
                 "https://github.com/RikkaApps/HiddenApiRefinePlugin"
             ),
             OpenSourceLib(
-                "RikkaX ParcelableList", MIT,
-                "https://github.com/RikkaApps/RikkaX"
-            ),
-            OpenSourceLib(
                 "kotlinx-serialization", APACHE,
                 "https://github.com/Kotlin/kotlinx.serialization"
             ),

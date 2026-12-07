@@ -90,6 +90,7 @@ import com.cc.libackupnext.ui.component.TargetIconBox
 import com.cc.libackupnext.ui.component.dimmedWhen
 import com.cc.libackupnext.ui.component.isMissing
 import com.cc.libackupnext.ui.component.rowTitleColor
+import com.cc.libackupnext.ui.component.rememberDoubleClickGuard
 import com.cc.libackupnext.ui.di.LocalBackupTargets
 import com.cc.libackupnext.ui.di.LocalBackupUseCase
 import com.cc.libackupnext.ui.di.LocalOperationPlanner
@@ -101,7 +102,6 @@ import com.cc.libackupnext.ui.dialog.BackupHelpDialog
 import com.cc.libackupnext.ui.dialog.BackupProgressDialog
 import com.cc.libackupnext.ui.dialog.EditTagsDialog
 import com.cc.libackupnext.ui.dialog.ProgressSection
-import com.cc.libackupnext.ui.dialog.rememberDoubleClickGuard
 import com.cc.libackupnext.ui.theme.heighLightColor
 import com.cc.libackupnext.ui.theme.rememberRowSelectionColor
 import com.cc.libackupnext.ui.theme.rememberRowSwipeState

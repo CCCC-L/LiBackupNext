@@ -6,6 +6,4 @@ package android.content.pm;
 interface IPackageManager {
      void setApplicationEnabledSetting(in String packageName, in int newState, int flags,
                 int userId, String callingPackage);
-
-     int getApplicationEnabledSetting(in String packageName, int userId);
 }

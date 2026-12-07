@@ -136,7 +136,6 @@ dependencies {
 
     implementation(libs.libsu.core)
     implementation(libs.libsu.service)
-    implementation(libs.rikkax.parcelablelist)
 
 
     implementation(platform(libs.kotlinx.serialization.bom))

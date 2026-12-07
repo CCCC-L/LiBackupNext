@@ -39,7 +39,6 @@ import com.cc.libackupnext.service.gateway.BackendErrors
 import com.cc.libackupnext.ui.component.AppSurfaceDialog
 import com.cc.libackupnext.ui.theme.rememberProgressFraction
 import com.cc.libackupnext.ui.util.formatSize
-import com.cc.libackupnext.util.AppLog
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -441,41 +440,3 @@ private fun unreadableSuffix(step: BackupStep): String =
 private fun unreadableFiles(sections: List<ProgressSection>): Long =
     sections.sumOf { section -> section.steps.sumOf { it.errors } }
 
-/**
- * 双击确认守卫：同一个动作 1 秒内点两次才算确认。
- *
- * 第一次点击只提示 [hint]，不执行操作，避免误触删除 / 覆盖这类危险按钮。
- */
-class DoubleClickGuard(
-    private val windowMillis: Long = 300L,
-    private val onFirstClick: () -> Unit = {}
-) {
-    private var pendingAction: String? = null
-    private var pendingAt = 0L
-
-    /** 返回 true 表示构成双击，可以执行操作。 */
-    fun consume(action: String): Boolean {
-        val now = SystemClock.elapsedRealtime()
-        return if (pendingAction == action && now - pendingAt < windowMillis) {
-            pendingAction = null
-            true
-        } else {
-            pendingAction = action
-            pendingAt = now
-            onFirstClick()
-            false
-        }
-    }
-
-    /** 取消待确认状态（例如弹窗关闭时）。 */
-    fun reset() {
-        pendingAction = null
-    }
-}
-
-@Composable
-fun rememberDoubleClickGuard(hint: String = "双击执行"): DoubleClickGuard =
-    remember(hint) {
-        // 全应用共用的 Toast：新提示会替换上一条，不会一条条排队
-        DoubleClickGuard { AppLog.toastOnMain(hint) }
-    }

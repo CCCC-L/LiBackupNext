@@ -4,7 +4,6 @@ import com.cc.libackupnext.data.BackupStep
 import com.cc.libackupnext.data.BackupProgress
 import com.cc.libackupnext.service.gateway.BackendErrors
 import com.cc.libackupnext.service.gateway.RemoteInterruptedException
-import com.cc.libackupnext.util.AppLog
 
 /**
  * 一次操作（备份 / 覆盖 / 恢复）跑完之后的分类结果。

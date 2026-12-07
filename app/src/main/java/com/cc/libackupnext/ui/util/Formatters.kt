@@ -7,18 +7,8 @@ import java.util.Date
 import java.util.Locale
 
 // SimpleDateFormat 不是线程安全的，用 ThreadLocal 复用，避免列表每行都 new 一个
-private val fullFormat = object : ThreadLocal<SimpleDateFormat>() {
-    override fun initialValue() = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
-}
-
 private val shortFormat = object : ThreadLocal<SimpleDateFormat>() {
     override fun initialValue() = SimpleDateFormat("yy-MM-dd HH:mm:ss", Locale.getDefault())
-}
-
-/** 完整时间：`2026-10-21 17:03:15`；时间戳无效时返回「未知」。 */
-fun formatDateTime(timestamp: Long): String {
-    if (timestamp <= 0) return "未知"
-    return fullFormat.get()!!.format(Date(timestamp))
 }
 
 /** 列表里的紧凑时间：`26-10-21 17:03:15`；时间戳无效时返回「未知」。 */
