@@ -22,7 +22,7 @@ import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Deselect
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.SwapVert
@@ -524,7 +524,7 @@ fun AppTopBar(
                     },
                     modifier = Modifier.requiredWidth(IconSlotWidth)
                 ) {
-                    Icon(Icons.Default.Person, contentDescription = "用户")
+                    Icon(Icons.Default.People, contentDescription = "用户")
                 }
                 DropdownMenu(
                     expanded = userMenuExpanded,

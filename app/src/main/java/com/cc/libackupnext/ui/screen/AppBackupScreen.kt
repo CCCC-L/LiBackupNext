@@ -20,7 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.outlined.QuestionMark
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -762,7 +762,7 @@ fun AppBackupScreen(
                     }
                 },
                 // 中间按钮换成帮助图标（无背景 IconButton）
-                middleIcon = Icons.AutoMirrored.Filled.HelpOutline,
+                middleIcon = Icons.Outlined.QuestionMark,
                 onMiddleClick = { showHelpDialog = true },
                 showSortMenu = false,
                 // 详情页不排序，但帮助按钮要留着
