@@ -3,6 +3,8 @@ package com.cc.libackupnext.data.prefs
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import com.cc.libackupnext.data.BackupGroup
+import com.cc.libackupnext.data.BackupTarget
 import com.cc.libackupnext.data.DefaultBackupDirs
 import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.RemoteRepo
@@ -55,6 +57,7 @@ private object Keys {
     const val PAUSED_APPS = "paused_apps"
     const val BLOCKLIST = "blocklist"
     const val APP_TAGS = "app_tags"
+    const val KINDS_MEMORY_PREFIX = "kinds_"
     const val EXTRA_DIRS = "extra_dirs"
     const val CHECK_UPDATE_ON_LAUNCH = "check_update_on_launch"
     const val COLOR_SEED = "color_seed"
@@ -350,6 +353,40 @@ internal class SharedAppTagsPrefs(context: Context) : AppTagsPrefs {
             ?.mapValues { (_, value) -> value.toSet() }
             .orEmpty()
     }.getOrDefault(emptyMap())
+}
+
+internal class SharedKindsMemoryPrefs(context: Context) : KindsMemoryPrefs {
+
+    private val prefs = PrefsFile.of(context)
+
+    override fun read(userId: Int, targets: List<BackupTarget>) = buildMap {
+        targets.forEach { target ->
+            // 坏一片不影响别的片
+            runCatching {
+                prefs.getString(key(target, userId), null)
+                    ?.parseJson<Map<String, List<String>>>()
+                    ?.forEach { (name, names) ->
+                        // 空数组 = 整行没勾，要留；全是未知类型才丢
+                        val groups = names.mapNotNullTo(HashSet()) { n ->
+                            BackupGroup.entries.find { it.name == n }
+                        }
+                        if (names.isEmpty() || groups.isNotEmpty()) put(name, groups)
+                    }
+            }
+        }
+    }
+
+    override fun write(userId: Int, target: BackupTarget, values: Map<String, Set<BackupGroup>>) {
+        val k = key(target, userId)
+        prefs.edit {
+            // Set 在 JSON 里没有原生表示，落成数组
+            if (values.isEmpty()) remove(k)
+            else putString(k, values.mapValues { (_, groups) -> groups.map { it.name } }.toJsonText())
+        }
+    }
+
+    private fun key(target: BackupTarget, userId: Int) =
+        "${Keys.KINDS_MEMORY_PREFIX}${target.name}_$userId"
 }
 
 internal class SharedPendingBatchStore(context: Context) : PendingBatchStore {

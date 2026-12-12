@@ -1,5 +1,7 @@
 package com.cc.libackupnext.data.prefs
 
+import com.cc.libackupnext.data.BackupGroup
+import com.cc.libackupnext.data.BackupTarget
 import com.cc.libackupnext.data.RemoteRepo
 import com.cc.libackupnext.data.SavedRepo
 import kotlinx.coroutines.flow.StateFlow
@@ -219,6 +221,20 @@ interface AppTagsPrefs {
 
     /** 整体替换；空集合的包名会被丢掉，表里不留空行。 */
     fun replace(tags: Map<String, Set<String>>)
+}
+
+/**
+ * 上次备份时的勾选范围，按备份目标分片存，用户维度落在 key 上。
+ *
+ * 分片是因为各页互不相干：文件页备份一次不该动到应用页的记忆。
+ */
+interface KindsMemoryPrefs {
+
+    /** 这几个目标上次的勾选（键是包名 / 路径 / 固定 id）。没记过的目标不出现。 */
+    fun read(userId: Int, targets: List<BackupTarget>): Map<String, Set<BackupGroup>>
+
+    /** 只覆盖这一个目标，别的目标原样不动。 */
+    fun write(userId: Int, target: BackupTarget, values: Map<String, Set<BackupGroup>>)
 }
 
 /**

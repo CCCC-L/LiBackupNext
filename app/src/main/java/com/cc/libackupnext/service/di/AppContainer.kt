@@ -4,12 +4,14 @@ import android.app.Application
 import com.cc.libackupnext.data.prefs.AppTagsPrefs
 import com.cc.libackupnext.data.prefs.BackupPrefs
 import com.cc.libackupnext.data.prefs.BlocklistPrefs
+import com.cc.libackupnext.data.prefs.KindsMemoryPrefs
 import com.cc.libackupnext.data.prefs.PendingBatchStore
 import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.data.prefs.RepoPrefs
 import com.cc.libackupnext.data.prefs.SharedAppTagsPrefs
 import com.cc.libackupnext.data.prefs.SharedBackupPrefs
 import com.cc.libackupnext.data.prefs.SharedBlocklistPrefs
+import com.cc.libackupnext.data.prefs.SharedKindsMemoryPrefs
 import com.cc.libackupnext.data.prefs.SharedPendingBatchStore
 import com.cc.libackupnext.data.prefs.SharedRepoPrefs
 import com.cc.libackupnext.data.prefs.SharedViewPrefs
@@ -37,7 +39,9 @@ import com.cc.libackupnext.service.root.RootMediaFileLister
 import com.cc.libackupnext.service.tags.AppTags
 import com.cc.libackupnext.service.tags.PrefsAppTags
 import com.cc.libackupnext.service.target.BackupTargets
+import com.cc.libackupnext.service.target.KindsMemory
 import com.cc.libackupnext.service.target.PrefsBackupTargets
+import com.cc.libackupnext.service.target.PrefsKindsMemory
 import com.cc.libackupnext.service.usecase.BackupUseCase
 import com.cc.libackupnext.service.usecase.DefaultBackupUseCase
 import com.cc.libackupnext.service.usecase.DefaultRestoreUseCase
@@ -143,6 +147,11 @@ class AppContainer(private val app: Application) {
 
     /** 备份目标的增删查：界面和恢复编排都用它，不直接改 prefs。 */
     val backupTargets: BackupTargets by lazy { PrefsBackupTargets(backupPrefs) }
+
+    /** 上次备份时的勾选范围存储，只有 [kindsMemory] 该拿到它。 */
+    private val kindsMemoryPrefs: KindsMemoryPrefs by lazy { SharedKindsMemoryPrefs(app) }
+
+    val kindsMemory: KindsMemory by lazy { PrefsKindsMemory(kindsMemoryPrefs) }
 
     /** 目录浏览（本地 / 远程），给仓库配置的文件夹选择器用。 */
     val browser: DirectoryBrowser by lazy { RcloneClient }

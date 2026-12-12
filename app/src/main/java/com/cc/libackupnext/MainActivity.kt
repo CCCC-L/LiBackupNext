@@ -41,6 +41,7 @@ import com.cc.libackupnext.ui.di.LocalBackupPrefs
 import com.cc.libackupnext.ui.di.LocalAppTags
 import com.cc.libackupnext.ui.di.LocalBackupTargets
 import com.cc.libackupnext.ui.di.LocalBackupUseCase
+import com.cc.libackupnext.ui.di.LocalKindsMemory
 import com.cc.libackupnext.ui.di.LocalBlocklist
 import com.cc.libackupnext.ui.di.LocalProfileTransfer
 import com.cc.libackupnext.ui.di.LocalDeviceGateway
@@ -88,6 +89,7 @@ class MainActivity : ComponentActivity() {
                 LocalBackupUseCase provides container.backup,
                 LocalRestoreUseCase provides container.restore,
                 LocalBackupTargets provides container.backupTargets,
+                LocalKindsMemory provides container.kindsMemory,
                 LocalRepoDisplay provides container.repoDisplay,
                 LocalViewPrefs provides container.viewPrefs,
                 LocalBackupPrefs provides container.backupPrefs,

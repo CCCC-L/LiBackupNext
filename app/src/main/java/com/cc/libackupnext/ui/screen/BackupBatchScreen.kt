@@ -93,6 +93,7 @@ import com.cc.libackupnext.ui.component.rowTitleColor
 import com.cc.libackupnext.ui.component.rememberDoubleClickGuard
 import com.cc.libackupnext.ui.di.LocalBackupTargets
 import com.cc.libackupnext.ui.di.LocalBackupUseCase
+import com.cc.libackupnext.ui.di.LocalKindsMemory
 import com.cc.libackupnext.ui.di.LocalOperationPlanner
 import com.cc.libackupnext.ui.di.LocalRepoReader
 import com.cc.libackupnext.ui.di.LocalRepoWriter
@@ -155,6 +156,7 @@ fun BackupBatchScreen(
     val writer = LocalRepoWriter.current
     val planner = LocalOperationPlanner.current
     val backupTargets = LocalBackupTargets.current
+    val kindsMemory = LocalKindsMemory.current
     // 备份 / 恢复走编排层：暂停应用、清理过期都在里面
     val backupCase = LocalBackupUseCase.current
     val restoreCase = LocalRestoreUseCase.current
@@ -351,6 +353,7 @@ fun BackupBatchScreen(
             }
             if (allRows.isEmpty()) return@LaunchedEffect
 
+            // 默认全量：历史勾选只在「更多 → 恢复上次的勾选」里用。
             allRows.forEach { selected[it.item.packageName] = it.target.kinds.toSet() }
             viewModel.markBatchSelectionInitialized(tab, mode)
             return@LaunchedEffect
@@ -404,6 +407,20 @@ fun BackupBatchScreen(
         }
     }
 
+    /**
+     * 点「备份」时记下整页的勾选；勾选过程不写盘。
+     * 取 `rows` 而不是 `targets()`：后者滤掉空集；系统页四个目标各写各的片。
+     */
+    fun commitKinds() {
+        rows.groupBy { it.target }.forEach { (target, list) ->
+            kindsMemory.remember(
+                currentUserId,
+                target,
+                list.associate { it.item.packageName to kindsOf(it.item.packageName) }
+            )
+        }
+    }
+
     fun toggleKind(app: AppInfo, group: BackupGroup) {
         if (group !in availableKindsOf(app.packageName)) return
         val current = kindsOf(app.packageName)
@@ -413,10 +430,7 @@ fun BackupBatchScreen(
     fun toggleApp(app: AppInfo) {
         val available = availableKindsOf(app.packageName)
         val current = kindsOf(app.packageName)
-        setKinds(
-            app.packageName,
-            if (current.containsAll(available)) emptySet() else available
-        )
+        setKinds(app.packageName, if (current.containsAll(available)) emptySet() else available)
     }
 
     /** 多选模式下点一行：在 / 不在多选里切换。右边的三个勾选框保持原样。 */
@@ -462,12 +476,24 @@ fun BackupBatchScreen(
         }
     }
 
-    /** 整行勾选：[targets] 全勾 / 全不勾。 */
+    /** 整行勾选：[targets] 全勾 / 全不勾。全选一律全量，不读记忆。 */
     fun toggleAll(targets: List<AppInfo>) {
         val allChecked = targets.isNotEmpty() &&
                 targets.all { kindsOf(it.packageName).containsAll(availableKindsOf(it.packageName)) }
         targets.forEach { app ->
             setKinds(app.packageName, if (allChecked) emptySet() else availableKindsOf(app.packageName))
+        }
+    }
+
+    /** 按上次备份时的勾选重勾一遍；没记过的行回到全量。 */
+    fun applyLastBackup() {
+        val remembered = kindsMemory.snapshot(currentUserId, targets)
+        rows.forEach { row ->
+            val available = row.target.kinds.toSet()
+            setKinds(
+                row.item.packageName,
+                remembered[row.item.packageName]?.intersect(available) ?: available
+            )
         }
     }
 
@@ -722,6 +748,8 @@ fun BackupBatchScreen(
 
     fun startCreate(resume: Boolean = false) {
         val (items, operationId) = resolveBatch(BatchAction.CREATE, resume) ?: return
+        // 记忆只在这里写：用户真的点了备份，这次勾选才算数。重试不重复写。
+        if (!resume) commitKinds()
         // 整批共用一个批次标识：仓库只打开一次（scrypt + 读索引 563ms）。
         // 重试沿用同一个值，中途已写入的快照和补齐的快照时间戳相同，不会多出一条备份。
         val batchId = operationId.toString()
@@ -1011,6 +1039,17 @@ fun BackupBatchScreen(
                             onClick = {
                                 onDismiss()
                                 selectUpdated()
+                            }
+                        )
+                    }
+
+                    // 管理页的勾选来自仓库里的类型，没有「上次怎么勾」这回事
+                    if (mode == BackupBatchMode.CREATE) {
+                        DropdownMenuItem(
+                            text = { Text("恢复上次的勾选") },
+                            onClick = {
+                                onDismiss()
+                                applyLastBackup()
                             }
                         )
                     }

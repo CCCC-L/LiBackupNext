@@ -15,6 +15,7 @@ import com.cc.libackupnext.service.gateway.RepoWriter
 import com.cc.libackupnext.service.progress.OperationPlanner
 import com.cc.libackupnext.service.profile.ProfileTransfer
 import com.cc.libackupnext.service.target.BackupTargets
+import com.cc.libackupnext.service.target.KindsMemory
 import com.cc.libackupnext.service.usecase.BackupUseCase
 import com.cc.libackupnext.service.usecase.RestoreUseCase
 
@@ -77,6 +78,11 @@ val LocalRestoreUseCase = staticCompositionLocalOf<RestoreUseCase> {
  */
 val LocalBackupTargets = staticCompositionLocalOf<BackupTargets> {
     error("BackupTargets 未提供：请确认 AppRoot 里有 CompositionLocalProvider")
+}
+
+/** 上次备份时的勾选范围：只给「恢复上次的勾选」用，不参与进入页面时的默认值。 */
+val LocalKindsMemory = staticCompositionLocalOf<KindsMemory> {
+    error("KindsMemory 未提供：请确认 AppRoot 里有 CompositionLocalProvider")
 }
 
 // ==================== 本地配置 ====================
