@@ -447,14 +447,12 @@ fn rpc(method: &str, input: &Value) -> Result<Value, String> {
 
 // ==================== 全局超时策略 ====================
 //
-// 远程操作只允许一套判定：rclone 看「到远端的连接有没有进展」。
-// 不能用「已传字节不增长」——core/stats 记的是 rclone 从请求体读到的量，
+// 判定统一交给 rustic 的 http-read-timeout（Fast 10s / Bulk 90s），这里的 Timeout 只当保险丝。
+// 不能用「已传字节不增长」判活——core/stats 记的是 rclone 从请求体读到的量，
 // 远端已死时本地管道照样涨（实测断网后每 20s 仍有 ~32KB）。
-// 快操作由 rustic 的 http-read-timeout 先判死，重操作由这里的 Timeout 判死。
 
-/// 一次远程 IO 允许的最长「无进展」时间。取 10s 是为了让重试有机会在短抖动后接上：
-/// rustic 侧整包重试 2 次，最坏 3 枪 × 10s + 退避 ≈ 33s 才判死。
-const REMOTE_TIMEOUT: &str = "10s";
+/// 比 Bulk 的 90s 晚 60s，防 rustic 没兜住时连接永远挂着。
+const REMOTE_TIMEOUT: &str = "150s";
 /// 建连超时；远端关机时所有操作都在这个时间内失败。
 const REMOTE_CONN_TIMEOUT: &str = "10s";
 /// 0 = 一次停顿即失败。重试是整包重传，对 32MB 的 pack 不划算 ——

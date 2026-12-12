@@ -1053,29 +1053,27 @@ fn cancelled_error() -> Box<rustic_core::RusticError> {
     )
 }
 
-/// 重试节奏，照 restic 的 `internal/backend/retry`：1s 起、翻倍、单次封顶，只按总时长约束。
-/// 预算比 restic 小一个量级 —— 备份期间目标应用被 SIGSTOP 冻结，等太久等于把它冻几分钟。
+/// 重试节奏：1s 起、每次翻倍，按次数收口。
+///
+/// 用次数而不是时间预算：真正的成本是「重发了几遍 32MB 的 pack」。
 #[derive(Clone, Copy)]
 struct RetryPolicy {
     initial: Duration,
-    max_delay: Duration,
-    budget: Duration,
+    /// 重试次数上限；0 = 一次都不重试。
+    max_attempts: u32,
 }
 
 impl RetryPolicy {
-    /// 快档：列快照 / 改备注 / 删快照，界面等着结果。
-    /// 15s：实测那次「同一连接连续报错、8 秒自愈」的抖动，10s 预算在第 7 秒就放弃了。
+    /// 快档：失败立刻报，用户自己再点。偷偷重试只会让 10s 变成 20s。
     const FAST: Self = Self {
         initial: Duration::from_secs(1),
-        max_delay: Duration::from_secs(4),
-        budget: Duration::from_secs(15),
+        max_attempts: 0,
     };
 
-    /// 重档：备份 / 恢复 / prune（一次传 32MB 的 pack）。
+    /// 重档：只重试连接类瞬时错误（见 [retryable]），2 次够覆盖中继重启。
     const BULK: Self = Self {
         initial: Duration::from_secs(1),
-        max_delay: Duration::from_secs(30),
-        budget: Duration::from_secs(120),
+        max_attempts: 2,
     };
 
     fn of(budget: Budget) -> Self {
@@ -1086,11 +1084,8 @@ impl RetryPolicy {
     }
 }
 
-/// 值不值得重试：只有永久错误不重试。4xx 判永久（401/403 要改凭据、404 是缺件），
-/// 5xx 和无状态码（拒连 / 超时 / 中途断开）可重试。
-///
-/// 重试很可能打在同一条连接上：rclone 的 smb 后端出错后会把连接放回池子，
-/// `mountShare` 对同名 share 不探活。share 级瞬时错误只能靠预算熬。
+/// 值不值得重试：4xx 永久不重试；超时不重试（远端在慢慢干活，重发只会再压 32MB）；
+/// 5xx 和拒连 / RST 可重试。
 fn retryable(error: &rustic_core::RusticError) -> bool {
     // 密码错、解密后校验不一致：重试一万次也一样
     if error.is_incorrect_password() || error.is_code("C003") {
@@ -1100,6 +1095,9 @@ fn retryable(error: &rustic_core::RusticError) -> bool {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = cause {
         if let Some(http) = current.downcast_ref::<reqwest::Error>() {
+            if http.is_timeout() {
+                return false;
+            }
             return match http.status().map(|status| status.as_u16()) {
                 Some(code) => !(400..500).contains(&code),
                 None => true,
@@ -1111,6 +1109,9 @@ fn retryable(error: &rustic_core::RusticError) -> bool {
             {
                 return false;
             }
+            if io.kind() == std::io::ErrorKind::TimedOut {
+                return false;
+            }
             return io.kind() != std::io::ErrorKind::NotFound;
         }
         cause = current.source();
@@ -1119,6 +1120,10 @@ fn retryable(error: &rustic_core::RusticError) -> bool {
     // source 链里取不到类型时按文本兜底，只认特征明显的写法
     let text = error.to_string();
     if text.contains("status client error") {
+        return false;
+    }
+    // rclone 的超时在文本里长这样：context deadline exceeded / i/o timeout
+    if text.contains("deadline exceeded") || text.contains("i/o timeout") {
         return false;
     }
     text.contains("status server error") || text.contains("error sending request for url")
@@ -1179,8 +1184,8 @@ impl ErrorReportingBackend {
                     if self.is_cancelled() {
                         return Err(error);
                     }
-                    // 永久错误，或预算不够再等一轮
-                    if !retryable(&error) || started.elapsed() + delay > self.policy.budget {
+                    // 次数用尽 / 永久错误
+                    if attempt >= self.policy.max_attempts || !retryable(&error) {
                         self.report(&error);
                         return Err(error);
                     }
@@ -1195,7 +1200,7 @@ impl ErrorReportingBackend {
                         ),
                     );
                     std::thread::sleep(delay);
-                    delay = (delay * 2).min(self.policy.max_delay);
+                    delay *= 2;
                 }
             }
         }
@@ -1547,9 +1552,8 @@ fn repository_backends(
     }
 }
 
-/// 远程操作的超时档位。每一档只有一个判定者：快档由 rustic 的
-/// `http-read-timeout` 判；重档由 rclone 的 `Timeout` 判，这里只是比它长的保险丝。
-/// 这一档同时决定 [RetryPolicy]：重档 120s 让 SMB 抖动自己过去，快档 15s。
+/// 远程操作的超时档位，同时决定 [RetryPolicy]：快档不重试，重档只重试连接类瞬时错误。
+/// 判定统一交给 rustic 的 `http-read-timeout`，rclone 的 `Timeout` 只是比它长的保险丝。
 #[derive(Clone, Copy)]
 enum Budget {
     /// 列快照 / 改备注 / 删快照。
@@ -1564,7 +1568,7 @@ impl Budget {
     fn read_timeout(self) -> &'static str {
         match self {
             Budget::Fast => "10s",
-            Budget::Bulk => "40s",
+            Budget::Bulk => "90s",
         }
     }
 
