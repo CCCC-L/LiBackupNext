@@ -2708,22 +2708,15 @@ fn restore_snapshots(request: &RestoreRequest) -> Result<(), Failure> {
 /// 恢复时同时写文件的线程数：手机上 4 个足够，再多只会和前台抢 CPU / IO。
 const RESTORE_THREADS: usize = 4;
 
-/// 分块读写的块大小，和 rustic 的平均分块大小一致，避免跨 blob 反复读。
-const RESTORE_CHUNK: usize = 1024 * 1024;
-
-/// 恢复线程的 nice 值：让内核优先调度前台 UI，恢复慢一点也不卡。
-const RESTORE_NICE: i32 = 10;
-
-/// 大文件内部再切几段并行读写。
+/// 恢复时同时在飞的 blob 请求数。
 ///
-/// 恢复是按「文件」并行的：应用数据里几百个文件能跑满 [RESTORE_THREADS] 个线程，
-/// 但 APK 这种单个几百 MB 的文件只占一个线程，实测只有 35~40 MB/s
-/// （微信 APK 解包要 7.5 秒）。这里把大文件本身按偏移切段，每段一个线程
-/// 用 `write_at` 定位写，线程之间不共享任何可变状态。
-const RESTORE_FILE_THREADS: usize = 4;
+/// 文件内部再开一层：APK 这种单文件只占一个 [RESTORE_THREADS] 线程，多要几个 blob 才跑得满。
+/// 同一个 QQ apk（368.6 MB）实测在飞 4 / 8 / 16 个约 10 / 20 / 25～40 MB/s；
+/// 再加会被云盘限速、内存也按「在飞数 × blob」涨，所以停在 16。
+const RESTORE_BLOBS_INFLIGHT: usize = 16;
 
-/// 小于这个大小就不折腾了，直接单线程写（别给几 KB 的小文件起线程）。
-const RESTORE_PARALLEL_MIN: usize = 4 * 1024 * 1024;
+/// 恢复线程降到的 nice 值：让前台（安装、滚动）优先拿到 CPU / IO。
+const RESTORE_NICE: i32 = 10;
 
 /// 把当前线程降为后台优先级（每个线程只设一次）。
 fn lower_thread_priority_once() {
@@ -2755,6 +2748,9 @@ fn restore_threads() -> usize {
 }
 
 /// 把单个文件按块读出并写入目标路径。
+///
+/// 刻意不用 `Repository::read_file_at`：读接口只能整块取，按固定长度切段会让跨段边界的块
+/// 被前后各下一次（1 MiB 段长实测多下 1.5 倍字节）。直接按 `node.content` 的块清单读，一块只读一次。
 fn restore_file<S: rustic_core::IndexedFull + Sync>(
     repository: &Repository<S>,
     node: &rustic_core::repofile::Node,
@@ -2764,84 +2760,36 @@ fn restore_file<S: rustic_core::IndexedFull + Sync>(
 
     lower_thread_priority_once();
 
-    let open = repository
-        .open_file(node)
-        .map_err(|e| describe_error(&e))?;
-
     // 上一轮可能留下同名目录 / 软链：直接 File::create 会 EISDIR，或者写穿到链接指向的文件
     remove_existing(target);
 
-    let size = node.meta.size as usize;
     let mut file =
         std::fs::File::create(target).map_err(|e| format!("{}: {e}", target.display()))?;
 
-    if size < RESTORE_PARALLEL_MIN {
-        // 小文件：单线程顺序写，省掉起线程的开销
-        let mut offset = 0usize;
-        while offset < size {
-            let len = RESTORE_CHUNK.min(size - offset);
-            let data = repository
-                .read_file_at(&open, offset, len)
-                .map_err(|e| describe_error(&e))?;
-            file.write_all(&data)
+    // content 是 None 的节点（空文件、目录、软链）没有内容可写，建出空文件就够了
+    let content = node.content.as_deref().unwrap_or(&[]);
+    for batch in content.chunks(RESTORE_BLOBS_INFLIGHT) {
+        // 批内并行取、批间按序写：写是顺序的，既不用 pwrite 也不用管落盘顺序
+        for blob in fetch_blobs(repository, batch)? {
+            file.write_all(&blob)
                 .map_err(|e| format!("{}: {e}", target.display()))?;
-            offset += len;
         }
-    } else {
-        // 大文件：按偏移切成几段并行读写，每段自己定位写，互不干扰
-        let workers = RESTORE_FILE_THREADS.min(size.div_ceil(RESTORE_PARALLEL_MIN));
-        let segment = size.div_ceil(workers);
-
-        // 只借用，不移动：几个线程共用同一个文件句柄和同一个 blob 列表
-        let file = &file;
-        let open = &open;
-        let outcome = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-
-            for index in 0..workers {
-                let start = index * segment;
-                let end = (start + segment).min(size);
-                if start >= end {
-                    continue;
-                }
-
-                handles.push(scope.spawn(move || -> Result<(), Failure> {
-                    lower_thread_priority_once();
-
-                    let mut offset = start;
-                    while offset < end {
-                        let len = RESTORE_CHUNK.min(end - offset);
-                        let data = repository
-                            .read_file_at(open, offset, len)
-                            .map_err(|e| describe_error(&e))?;
-                        write_at(file, &data, offset as u64)
-                            .map_err(|e| format!("{}: {e}", target.display()))?;
-                        offset += len;
-                    }
-                    Ok(())
-                }));
-            }
-
-            let mut failure: Option<Failure> = None;
-            for handle in handles {
-                match handle.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        failure.get_or_insert(error);
-                    }
-                    Err(_) => {
-                        failure.get_or_insert_with(|| Failure::app("恢复线程异常退出"));
-                    }
-                }
-            }
-            failure.map_or(Ok(()), Err)
-        });
-
-        outcome?;
     }
 
     file.flush()
         .map_err(|e| format!("{}: {e}", target.display()))?;
+
+    // 长度必须和快照里记的一致：短了说明有块没取到，宁可当场报错也别留个错位的文件
+    // 让用户以为恢复成功（这种文件可能几个月后才被发现）。
+    let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if written != node.meta.size {
+        return Err(format!(
+            "{}: 大小不符（写入 {written} 字节，快照记的是 {} 字节）",
+            target.display(),
+            node.meta.size
+        )
+        .into());
+    }
     drop(file);
 
     // 还原文件权限，有些应用数据必须是 0600
@@ -2855,6 +2803,59 @@ fn restore_file<S: rustic_core::IndexedFull + Sync>(
     }
 
     Ok(())
+}
+
+/// 取一批块，返回顺序与传入的块清单一致。
+///
+/// 只有一块就在当前线程读：应用数据里绝大多数文件只有一块，为它起线程比读本身还贵。
+fn fetch_blobs<S: rustic_core::IndexedFull + Sync>(
+    repository: &Repository<S>,
+    ids: &[rustic_core::DataId],
+) -> Result<Vec<Bytes>, Failure> {
+    if let [only] = ids {
+        return Ok(vec![read_blob(repository, only)?]);
+    }
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                scope.spawn(move || {
+                    lower_thread_priority_once();
+                    read_blob(repository, id)
+                })
+            })
+            .collect();
+
+        let mut blobs = Vec::with_capacity(handles.len());
+        let mut failure: Option<Failure> = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(blob)) => blobs.push(blob),
+                Ok(Err(error)) => {
+                    failure.get_or_insert(error);
+                }
+                Err(_) => {
+                    failure.get_or_insert_with(|| Failure::app("恢复线程异常退出"));
+                }
+            }
+        }
+        // 有一块没取到就是缺的，绝不能拿去写盘：短一块会让后面所有内容整体错位
+        failure.map_or(Ok(blobs), Err)
+    })
+}
+
+/// 读一整块数据（解压后的原始字节）。
+fn read_blob<S: rustic_core::IndexedFull + Sync>(
+    repository: &Repository<S>,
+    id: &rustic_core::DataId,
+) -> Result<Bytes, Failure> {
+    repository
+        .get_blob_cached(
+            &rustic_core::BlobId::from(*id),
+            rustic_core::repofile::BlobType::Data,
+        )
+        .map_err(|e| describe_error(&e))
 }
 
 /// 把时间写回文件 / 目录。
@@ -2902,7 +2903,7 @@ fn join_inside_dest(
 
 /// 把快照内容展开到 dest（快照里的路径都是相对路径）。
 ///
-/// 目录先建好，文件内容用固定线程池并行写、每块 1 MiB，避免大文件整个读进内存。
+/// 目录先建好，文件内容按文件并行写，单个文件内部再按块并发取，避免大文件整个读进内存。
 fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
     repository: &Repository<S>,
     snapshot: &SnapshotFile,
@@ -3071,20 +3072,6 @@ fn create_symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::
 
 #[cfg(not(unix))]
 fn create_symlink(_target: &std::path::Path, _link: &std::path::Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-/// 在指定偏移写一块数据（Android 上是 pwrite）。
-///
-/// 大文件并行恢复靠它：几个线程各写自己那一段，不需要加锁，也不用管顺序。
-#[cfg(unix)]
-fn write_at(file: &std::fs::File, data: &[u8], offset: u64) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.write_all_at(data, offset)
-}
-
-#[cfg(not(unix))]
-fn write_at(_file: &std::fs::File, _data: &[u8], _offset: u64) -> std::io::Result<()> {
     Ok(())
 }
 
