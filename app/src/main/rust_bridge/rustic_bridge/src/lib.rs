@@ -1216,6 +1216,10 @@ impl ErrorReportingBackend {
         if self.reported.swap(true, Ordering::SeqCst) {
             return;
         }
+        // 缓存的 Repository 握着这个实例，cancel 永不复位，先清掉。
+        clear_repo_cache();
+        invalidate_indexed_repo();
+        invalidate_backup_repo();
         // 先落帧再置 cancel：置位后后续调用会被短路，帧必须已经写进缓冲区。
         // ACTIVE_PROGRESS 为空说明这次不是备份 / 恢复（列目录、改备注等），静默跳过。
         if let Ok(guard) = ACTIVE_PROGRESS.lock() {
