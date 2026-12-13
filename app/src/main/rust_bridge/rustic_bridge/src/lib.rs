@@ -2705,8 +2705,8 @@ fn restore_snapshots(request: &RestoreRequest) -> Result<(), Failure> {
     Ok(())
 }
 
-/// 恢复时同时写文件的线程数：手机上 4 个足够，再多只会和前台抢 CPU / IO。
-const RESTORE_THREADS: usize = 4;
+/// 恢复时同时写文件的线程数：小文件只有一块，并发数就是吞吐上限（4→16 实测 3 倍）。
+const RESTORE_THREADS: usize = 16;
 
 /// 恢复时同时在飞的 blob 请求数。
 ///
@@ -2739,12 +2739,12 @@ fn lower_thread_priority_once() {
     });
 }
 
-/// 恢复线程数：最多 4 个，且给系统留一个核。
+/// 恢复线程数：8 核及以上跑满 16，小核机器按两倍核心数收，最少留 4。
 fn restore_threads() -> usize {
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(2);
-    RESTORE_THREADS.min(cores.saturating_sub(1)).max(1)
+    RESTORE_THREADS.min(cores * 2).max(4)
 }
 
 /// 把单个文件按块读出并写入目标路径。
