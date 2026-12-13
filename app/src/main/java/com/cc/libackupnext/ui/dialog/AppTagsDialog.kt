@@ -298,9 +298,10 @@ fun TagFilterDialog(
             verticalAlignment = Alignment.CenterVertically
         ) {
             TextButton(onClick = onClear) { Text("取消") }
+            // 空集 = 不筛选，和取消的结果一样，没理由禁用；勾了却命中 0 个才拦
             TextButton(
                 onClick = onConfirm,
-                enabled = selected.isNotEmpty() && matched > 0
+                enabled = selected.isEmpty() || matched > 0
             ) {
                 Text("确定")
             }
