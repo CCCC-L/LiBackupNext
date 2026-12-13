@@ -354,8 +354,9 @@ class MainViewModel(
 
         // 标签变了：列表要重算（可能正按标签筛选，改完标签结果就不同了）。
         // 详情页 / 批量页读的是同一个 flow，不用各自再订阅一遍。
+        // 不回顶部：用户是在详情页里改标签，退回来要能接着看原来那一行。
         viewModelScope.launch {
-            appTags.map.drop(1).collect { applyFiltersAndSort() }
+            appTags.map.drop(1).collect { applyFiltersAndSort(scrollToTop = false) }
         }
 
         // 正在筛选的标签消失了（带它的应用全被卸载 / 全被拉黑）：从条件里摘掉。
@@ -591,13 +592,21 @@ class MainViewModel(
     }
 
     // ==================== 过滤 / 搜索 / 排序 ====================
-    fun applyFiltersAndSort() {
+    /**
+     * 按当前的排序 / 筛选 / 搜索条件重算列表。
+     *
+     * @param scrollToTop 重算后回到顶部。视图参数变了（排序、筛选、搜索）传 true —— 用户
+     *   刚改了条件，要他从新列表的开头看起；数据自己变了（标签被编辑）传 false ——
+     *   列表成员通常没变，变了也由 LazyColumn 的稳定 key 保住位置，主动抹掉位置只会
+     *   让用户从详情页退回来时找不到刚才那一行。
+     */
+    fun applyFiltersAndSort(scrollToTop: Boolean = true) {
         persistSortOptions()
         sortJob?.cancel()
         sortJob = viewModelScope.launch {
             val filtered = withContext(Dispatchers.Default) { computeDisplay(_allApps.value) }
             _displayApps.value = filtered
-            requestScrollToTop()
+            if (scrollToTop) requestScrollToTop()
         }
     }
 
