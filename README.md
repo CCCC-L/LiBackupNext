@@ -2,7 +2,7 @@
 
 一个基于 [rustic](https://github.com/rustic-rs/rustic) 的 Android 应用与数据备份工具。
 需要 **root**，支持整应用备份、批量操作、多用户和增量去重；仓库可以放在本地目录，
-也可以放在 WebDAV / SFTP / SMB 远程服务上。
+也可以放在 WebDAV / SFTP / SMB / FTP 远程服务上。
 
 ## 特性
 
@@ -16,7 +16,7 @@
 **仓库与操作**
 
 - **增量去重**：rustic 的内容寻址存储，重复数据只存一份，重复备份只写变化的部分
-- **多仓库**：本地 / WebDAV / SFTP / SMB
+- **多仓库**：本地 / WebDAV / SFTP / SMB / FTP
 - **批量操作**：一次备份 / 恢复 / 覆盖 / 删除多个目标，支持按版本变化筛选；中断后可以「继续未完成」续批
 - **多用户**：备份 / 恢复指定 Android 用户（工作资料、分身）；备份前 SIGSTOP 暂停应用，恢复前 force-stop
 - **应用操作**：强停、冻结 / 解冻、清空数据、卸载、开关 Wi-Fi
@@ -47,7 +47,7 @@
         │                ▼
         │          librclone.so（Go 版精简 rclone，进程内 RC：列目录 / serve restic）
         ▼                │
-  本地仓库目录       serve restic：127.0.0.1 随机端口 + token（连 WebDAV / SFTP / SMB）
+  本地仓库目录       serve restic：127.0.0.1 随机端口 + token（连 WebDAV / SFTP / SMB / FTP）
      rustic_core + rustic_backend（rest feature，远程时用 rest_url）
 ```
 
@@ -86,7 +86,7 @@ cargo install cargo-ndk
 - `-PrustAbis` 默认 `arm64-v8a,x86_64`；debug 带 x86_64，release 的 `abiFilters` 只留 arm64-v8a。环境变量 `CARGO` / `GO` / `ANDROID_NDK_HOME` / `GOPROXY` 可覆盖工具路径。
 - `BuildConfig` 写入 `APP_VERSION`（更新检查用）以及从 Cargo.toml 读出的 `RUSTIC_CORE_VERSION` / `RUSTIC_BACKEND_VERSION`（设置页展示）。
 - `scripts/build-librclone.sh` 用于单独重编某个 ABI 排错，`scripts/dedupe-hardlinks.sh` 用于修复早期版本恢复时丢失的硬链接；`.github/workflows/release.yml` 打 tag 自动构建、签名并发 Release。
-- **体积优化**：release 用 fat LTO + `opt-level="s"` + `panic=abort` + strip，Go 侧 `-trimpath -ldflags="-s -w"`，rclone 只注册 `local/webdav/sftp/smb` 与 `serve restic`（29MB → 约 19MB）；APK 排除多余的 `.so` / `.h`，`useLegacyPackaging` 压缩 so 与 dex，资源裁剪但不混淆。
+- **体积优化**：release 用 fat LTO + `opt-level="s"` + `panic=abort` + strip，Go 侧 `-trimpath -ldflags="-s -w"`，rclone 只注册 `local/webdav/sftp/smb/ftp` 与 `serve restic`（29MB → 约 19MB）；APK 排除多余的 `.so` / `.h`，`useLegacyPackaging` 压缩 so 与 dex，资源裁剪但不混淆。
 
 ## 仓库结构
 

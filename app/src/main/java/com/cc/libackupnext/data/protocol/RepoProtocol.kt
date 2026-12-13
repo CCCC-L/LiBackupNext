@@ -23,7 +23,7 @@ interface RepoProtocol {
     /** 本地协议不生成 rclone 远程配置，目录浏览也走 local 后端。 */
     val isLocal: Boolean get() = false
 
-    /** 支持的登录方式；空列表表示不需要认证（本地）。 */
+    /** 支持的登录方式；空列表表示表单不出「认证方式」下拉（本地、只有密码的 FTP）。 */
     val auths: List<RepoAuthOption> get() = emptyList()
 
     /** 「名称」字段的默认值：本地显示中文，远程用小写协议名。 */
@@ -79,7 +79,9 @@ sealed interface RepoField {
         val placeholder: String = "",
         val secret: Boolean = false,
         val multiline: Boolean = false,
-        override val required: Boolean = false
+        override val required: Boolean = false,
+        /** 纯数字字段：UI 只收数字字符。 */
+        val digitsOnly: Boolean = false
     ) : RepoField
 
     /** 下拉选择，例如认证方式。 */
@@ -109,7 +111,8 @@ object RepoProtocols {
         LocalProtocol,
         WebDavProtocol,
         SftpProtocol,
-        SmbProtocol
+        SmbProtocol,
+        FtpProtocol
     )
 
     /** 按存储键取协议；不认识的 key 回落到占位协议，能显示、能删，但不可用。 */

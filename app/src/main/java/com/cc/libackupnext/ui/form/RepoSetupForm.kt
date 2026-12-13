@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
@@ -28,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cc.libackupnext.data.RemoteRepo
@@ -156,7 +158,8 @@ fun RepoSetupForm(
                             value = repo[field.id],
                             onValueChange = { onRepoChange(repo.with(field.id, it)) },
                             enabled = enabled,
-                            placeholder = field.placeholder
+                            placeholder = field.placeholder,
+                            digitsOnly = field.digitsOnly
                         )
                     }
 
@@ -301,7 +304,9 @@ private fun InputField(
     enabled: Boolean,
     placeholder: String,
     modifier: Modifier = Modifier,
-    trailing: (@Composable () -> Unit)? = null
+    trailing: (@Composable () -> Unit)? = null,
+    /** 只收数字字符，空值仍允许（由协议自己给缺省）。 */
+    digitsOnly: Boolean = false
 ) {
     val colors = MaterialTheme.colorScheme
     FieldSurface(
@@ -312,9 +317,16 @@ private fun InputField(
     ) {
         BasicTextField(
             value = value,
-            onValueChange = onValueChange,
+            onValueChange = { raw ->
+                onValueChange(if (digitsOnly) raw.filter(Char::isDigit) else raw)
+            },
             enabled = enabled,
             singleLine = true,
+            keyboardOptions = if (digitsOnly) {
+                KeyboardOptions(keyboardType = KeyboardType.Number)
+            } else {
+                KeyboardOptions.Default
+            },
             modifier = Modifier.fillMaxWidth(),
             textStyle = MaterialTheme.typography.bodyLarge.copy(
                 color = if (enabled) colors.onSurface else colors.fieldDisabledTextColor
@@ -333,7 +345,7 @@ private fun InputField(
     }
 }
 
-/** 下拉字段（目前只有认证方式用），选项由协议声明。 */
+/** 下拉字段（认证方式、FTP 连接方式），选项由协议声明。 */
 @Composable
 private fun SelectField(
     field: RepoField.Select,

@@ -570,10 +570,10 @@ fn obscure(plain: &str) -> Result<String, String> {
 fn prepare_fs(fs_json: &str) -> Result<(Value, bool), String> {
     let mut fs: Value =
         serde_json::from_str(fs_json).map_err(|e| format!("远程服务配置无效：{e}"))?;
+    // 空密码也要转：rclone 的 ftp 后端对 pass 一律 Reveal，空串会报
+    // "input too short when revealing password"。FTP 匿名登录（密码留空）会走到这里。
     if let Some(pass) = fs.get("pass").and_then(Value::as_str).map(str::to_string) {
-        if !pass.is_empty() {
-            fs["pass"] = json!(obscure(&pass)?);
-        }
+        fs["pass"] = json!(obscure(&pass)?);
     }
     let insecure = fs
         .as_object_mut()
