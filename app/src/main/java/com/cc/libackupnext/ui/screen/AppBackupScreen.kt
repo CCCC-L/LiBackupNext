@@ -96,10 +96,17 @@ import com.cc.libackupnext.util.BackupNotifier
 import com.cc.libackupnext.util.KeepAwake
 import com.cc.libackupnext.util.NotifierSession
 import com.topjohnwu.superuser.Shell
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** 写仓库要几秒；页面退出会取消 rememberCoroutineScope，整段放进 NonCancellable 跑完。 */
+private fun CoroutineScope.launchWrite(block: suspend () -> Unit) {
+    launch { withContext(NonCancellable) { block() } }
+}
 
 @Composable
 fun AppBackupScreen(
@@ -143,6 +150,8 @@ fun AppBackupScreen(
     // 标签编辑弹窗：列表行不显示标签，详情页是唯一能看到 / 改这个应用标签的地方
     var showTagEditor by remember { mutableStateOf(false) }
     val tagMap by viewModel.tagMap.collectAsState()
+    // 仓库概况版本号：变了就重读本页快照列表
+    val backupRevision by viewModel.backupRevision.collectAsState()
 
     // ==================== 应用状态 ====================
     val currentUserId by viewModel.currentUserId.collectAsState()
@@ -263,7 +272,6 @@ fun AppBackupScreen(
             entries.filter { it.description?.contains(query, ignoreCase = true) == true }
         }
     }
-    var reloadKey by remember { mutableStateOf(0) }
     var editingEntry by remember { mutableStateOf<BackupEntry?>(null) }
     // 只记时间戳，条目每次从 entries 现取：锁定 / 改备注会换快照 id，
     // 拿旧对象去删除会打到不存在的 id
@@ -441,7 +449,6 @@ fun AppBackupScreen(
                 OperationOutcome.Success -> {
                     session.finish(0, 1)
                     viewModel.clearPending()
-                    reloadKey++
                     // 备份完只刷新备份数，不用重新拉整个应用列表
                     viewModel.refreshBackupInfo()
                 }
@@ -495,12 +502,11 @@ fun AppBackupScreen(
         }
 
         managingTime = null
-        scope.launch {
+        scope.launchWrite {
             KeepAwake.acquire(context)
             try {
                 writer.deleteSelected(entry, groups)
                     .onSuccess {
-                        reloadKey++
                         // 删掉一条备份：只刷新列表里的备份数 / 备份时间
                         viewModel.refreshBackupInfo()
                     }
@@ -519,22 +525,14 @@ fun AppBackupScreen(
         if (lockBusy) return
         val toLock = !entry.locked
 
-        scope.launch {
+        scope.launchWrite {
             lockBusy = true
             try {
                 writer.setEntryLock(entry, toLock)
                     .onSuccess {
                         AppLog.toastOnMain(if (toLock) "已锁定" else "已解锁")
-                        val fresh = withContext(Dispatchers.IO) {
-                            reader.loadEntries(displayApp.packageName, displayApp.name)
-                        }.getOrNull()
-                        if (fresh == null) {
-                            // 锁写进去了但列表没读回来：关掉弹窗，别对着旧 id 操作
-                            managingTime = null
-                            reloadKey++
-                        } else {
-                            entries = fresh
-                        }
+                        // 概况刷新后 revision 递增，列表 / 详情页 / 弹窗一起换成新数据
+                        viewModel.refreshBackupInfo()
                     }
                     .onFailure {
                         AppLog.e("锁定", "修改锁定状态失败", it)
@@ -551,14 +549,13 @@ fun AppBackupScreen(
     /** 删除当前包下的所有快照（含图标快照）。 */
     fun deleteAllBackups() {
         confirmDeleteAll = false
-        scope.launch {
+        scope.launchWrite {
             val count = deleteAllBackupsWithFeedback(
                 writer = writer,
                 context = context,
                 packageName = displayApp.packageName,
             )
             if (count != null) {
-                reloadKey++
                 // 备份全删了，只在备份里存在的应用也要从列表里去掉，整表重读
                 viewModel.loadList(scrollToTop = false)
             }
@@ -635,7 +632,6 @@ fun AppBackupScreen(
                 OperationOutcome.Success -> {
                     session.finish(0, 1)
                     viewModel.clearPending()
-                    reloadKey++
                     // 恢复可能把已经删掉的目录重新建出来，重算一次「还在不在」，
                     // 否则 header 会一直停在划线置灰的状态
                     dirExistsTick++
@@ -668,8 +664,8 @@ fun AppBackupScreen(
         }
     }
 
-    // 进入页面 / 备份结束后，按包名 tag 查一次仓库
-    LaunchedEffect(displayApp.packageName, backupRunning, reloadKey) {
+    // 进入页面 / 仓库概况刷新后，按包名 tag 查一次仓库（写后只重读一次）
+    LaunchedEffect(displayApp.packageName, backupRevision) {
         if (backupRunning) return@LaunchedEffect
         val result = withContext(Dispatchers.IO) {
             reader.loadEntries(displayApp.packageName, displayApp.name)
@@ -716,10 +712,11 @@ fun AppBackupScreen(
             if (it.ids.toSet() == targetIds) it.copy(description = description) else it
         }
 
-        scope.launch {
+        scope.launchWrite {
             writer.updateEntryDescription(entry, description)
                 .onSuccess {
-                    reloadKey++
+                    // 备注也在概况里，刷新后列表行和详情一起更新
+                    viewModel.refreshBackupInfo()
                 }.onFailure {
                     AppLog.e("备注", "修改备注失败", it)
                     AppLog.toastOnMain("修改备注失败：${it.message ?: "未知错误"}")

@@ -327,6 +327,13 @@ class MainViewModel(
         }
     }
 
+    // ==================== 仓库概况版本号 ====================
+    // 声明在 init 之前：loadList() 在 init 里就会同步递增它
+    private val _backupRevision = MutableStateFlow(0)
+
+    /** 仓库概况版本号：写完成 / 重读概况时 +1，详情页据此重读快照列表。 */
+    val backupRevision: StateFlow<Int> = _backupRevision.asStateFlow()
+
     // ==================== init ====================
     init {
         // 用户列表和「其他」页条数：和列表数据无关，进来就取
@@ -442,6 +449,8 @@ class MainViewModel(
     ) {
         val userId = currentUserId.value
         loadJob?.cancel()
+        // 先通知详情页重读快照，和概况刷新并行（loadList 里要查已装应用，很慢）
+        _backupRevision.update { it + 1 }
         loadJob = viewModelScope.launch {
             if (!silent) {
                 _loadError.value = null
@@ -592,6 +601,8 @@ class MainViewModel(
      * 而备份并不会改变「装了哪些应用」，没必要付这个成本。
      */
     fun refreshBackupInfo() {
+        // 写操作已完成：立刻通知详情页重读快照，不等概况刷新
+        _backupRevision.update { it + 1 }
         viewModelScope.launch {
             loadBackupSummaries(_allApps.value)
             _displayApps.value = withContext(Dispatchers.Default) { computeDisplay(_allApps.value) }
