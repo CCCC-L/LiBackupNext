@@ -39,6 +39,7 @@ use rustic_core::{LimitOption, PruneOptions};
 // ErrorReportingBackend 委托读写的类型。0.14 起 backend / id 是 pub(crate)，只能从根部导入。
 use rustic_core::{BytesList, FileType, Id, ReadBackend, TreeId, WriteBackend};
 use bytes::Bytes;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use std::ffi::c_void;
@@ -63,7 +64,7 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     path: JString<'local>,
 ) -> jint {
     let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
-        let value: String = env.get_string(&path)?.into();
+        let value = path.try_to_string(&env)?;
         let _ = LOG_DIR.set(value);
         Ok(0)
     });
@@ -384,14 +385,40 @@ fn is_locked(snapshot: &SnapshotFile) -> bool {
     snapshot.delete == DeleteOption::Never
 }
 
+/// 响应里统一的失败字段：成功时两个字段都不出现（`skip_serializing_if`）。
 #[derive(Serialize)]
-struct ListResponse {
-    ok: bool,
-    snapshots: Vec<SnapshotInfo>,
+struct WireError {
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+}
+
+impl WireError {
+    fn none() -> Self {
+        Self {
+            error: None,
+            reason: None,
+        }
+    }
+}
+
+impl From<Failure> for WireError {
+    fn from(failure: Failure) -> Self {
+        let reason = failure.reason_wire();
+        Self {
+            error: Some(failure.message),
+            reason,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ListResponse {
+    ok: bool,
+    snapshots: Vec<SnapshotInfo>,
+    #[serde(flatten)]
+    err: WireError,
 }
 
 impl ListResponse {
@@ -399,18 +426,15 @@ impl ListResponse {
         Self {
             ok: true,
             snapshots,
-            error: None,
-            reason: None,
+            err: WireError::none(),
         }
     }
 
     fn err(failure: impl Into<Failure>) -> Self {
-        let failure = failure.into();
         Self {
             ok: false,
             snapshots: Vec::new(),
-            reason: failure.reason_wire(),
-            error: Some(failure.message),
+            err: failure.into().into(),
         }
     }
 }
@@ -418,18 +442,15 @@ impl ListResponse {
 #[derive(Serialize)]
 struct BridgeResponse {
     ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
+    #[serde(flatten)]
+    err: WireError,
 }
 
 impl BridgeResponse {
     fn ok() -> Self {
         Self {
             ok: true,
-            error: None,
-            reason: None,
+            err: WireError::none(),
         }
     }
 
@@ -442,8 +463,7 @@ impl From<Failure> for BridgeResponse {
     fn from(failure: Failure) -> Self {
         Self {
             ok: false,
-            reason: failure.reason_wire(),
-            error: Some(failure.message),
+            err: failure.into(),
         }
     }
 }
@@ -534,6 +554,13 @@ impl From<&str> for Failure {
     }
 }
 
+/// rustic 调用返回 `Box<RusticError>`：直接 `?` 就转成 [Failure]。
+impl From<Box<rustic_core::RusticError>> for Failure {
+    fn from(error: Box<rustic_core::RusticError>) -> Self {
+        describe_error(&error)
+    }
+}
+
 /// 只用于拼接；原因要靠 [Failure::context] 传递，`format!` 之后会丢。
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -566,10 +593,8 @@ struct LayoutResponse {
     data: bool,
     index: bool,
     snapshots: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
+    #[serde(flatten)]
+    err: WireError,
 }
 
 impl LayoutResponse {
@@ -581,8 +606,7 @@ impl LayoutResponse {
             data: layout.data,
             index: layout.index,
             snapshots: layout.snapshots,
-            error: None,
-            reason: None,
+            err: WireError::none(),
         }
     }
 
@@ -594,8 +618,7 @@ impl LayoutResponse {
             data: false,
             index: false,
             snapshots: false,
-            reason: failure.reason_wire(),
-            error: Some(failure.message),
+            err: failure.into(),
         }
     }
 }
@@ -672,9 +695,9 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     options: JString<'local>,
 ) -> jint {
     let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
-        let path: String = env.get_string(&path)?.into();
-        let password: String = env.get_string(&password)?.into();
-        let options: String = env.get_string(&options)?.into();
+        let path = path.try_to_string(&env)?;
+        let password = password.try_to_string(&env)?;
+        let options = options.try_to_string(&env)?;
         let options: BTreeMap<String, String> =
             serde_json::from_str(&options).unwrap_or_default();
         set_repo(&path, &password, options);
@@ -692,22 +715,15 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
 /// 校验密码，不读写全局仓库凭据。返回 0 成功，1 业务失败，2 共享内存不可用。
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeInitRepo<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
-    let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
-        let ptr = env.get_direct_buffer_address(&buffer)?;
-        let capacity = env.get_direct_buffer_capacity(&buffer)?;
-
-        if ptr.is_null() || capacity <= 4 {
-            return Ok(2);
-        }
-
-        Ok(handle_init(ptr, capacity))
-    });
-
-    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    run_simple(env, buffer, |ptr, capacity| {
+        handle_json_request(ptr, capacity, |request: &InitRequest| {
+            init_repo(&request.path, &request.password, &request.options, request.force_init)
+        })
+    })
 }
 
 /// `RusticServer.nativeRepoLayout(buffer: ByteBuffer): Int`
@@ -720,57 +736,25 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     buffer: JByteBuffer<'local>,
 ) -> jint {
     run_simple(env, buffer, |ptr, capacity| {
-        let request = match read_frame_at(ptr, capacity, 0).and_then(|bytes| {
-            serde_json::from_slice::<RepoLayoutRequest>(&bytes)
-                .map_err(|e| Failure::app(e.to_string()))
-        }) {
+        let request: RepoLayoutRequest = match read_request(ptr, capacity) {
             Ok(request) => request,
-            Err(failure) => {
-                write_layout_response(ptr, capacity, LayoutResponse::err(failure));
+            Err(message) => {
+                write_json(ptr, capacity, &LayoutResponse::err(message.into()));
                 return 1;
             }
         };
 
         match repo_layout(&request.path, &request.options) {
             Ok(layout) => {
-                write_layout_response(ptr, capacity, LayoutResponse::ok(layout));
+                write_json(ptr, capacity, &LayoutResponse::ok(layout));
                 0
             }
             Err(failure) => {
-                write_layout_response(ptr, capacity, LayoutResponse::err(failure));
+                write_json(ptr, capacity, &LayoutResponse::err(failure));
                 1
             }
         }
     })
-}
-
-fn write_layout_response(ptr: *mut u8, capacity: usize, response: LayoutResponse) {
-    if let Ok(json) = serde_json::to_vec(&response) {
-        write_frame_at(ptr, capacity, 0, &json);
-    }
-}
-
-fn handle_init(ptr: *mut u8, capacity: usize) -> jint {
-    let request = match read_frame_at(ptr, capacity, 0)
-        .and_then(|bytes| serde_json::from_slice::<InitRequest>(&bytes).map_err(|e| Failure::app(e.to_string())))
-    {
-        Ok(request) => request,
-        Err(message) => {
-            write_response(ptr, capacity, &BridgeResponse::err(message));
-            return 1;
-        }
-    };
-
-    match init_repo(&request.path, &request.password, &request.options, request.force_init) {
-        Ok(()) => {
-            write_response(ptr, capacity, &BridgeResponse::ok());
-            0
-        }
-        Err(message) => {
-            write_response(ptr, capacity, &BridgeResponse::err(message));
-            1
-        }
-    }
 }
 
 /// 建库或打开仓库，**不读写全局 `REPO_CONFIG`，也不碰缓存**（失败无需回滚）。
@@ -794,11 +778,9 @@ fn init_repo(
         return init_empty_repo(&repo_opts, &backends, &credentials);
     }
 
-    Repository::new(&repo_opts, &backends)
-        .map_err(|e| describe_error(&e))?
-        .open(&credentials)
-        .map(|_| ())
-        .map_err(|e| describe_error(&e))
+    Repository::new(&repo_opts, &backends)?
+        .open(&credentials)?;
+    Ok(())
 }
 
 /// 空仓库里建库：唯一的成功路径，失败原因原样交出去（不再和 open 的错误拼在一起）。
@@ -807,11 +789,9 @@ fn init_empty_repo(
     backends: &RepositoryBackends,
     credentials: &Credentials,
 ) -> Result<(), Failure> {
-    Repository::new(opts, backends)
-        .map_err(|e| describe_error(&e))?
-        .init(credentials, &KeyOptions::default(), &ConfigOptions::default())
-        .map(|_| ())
-        .map_err(|e| describe_error(&e))
+    Repository::new(opts, backends)?
+        .init(credentials, &KeyOptions::default(), &ConfigOptions::default())?;
+    Ok(())
 }
 
 /// 查五类文件在不在（不打开仓库，不需要密码）。
@@ -837,11 +817,10 @@ fn repo_layout(path: &str, options: &BTreeMap<String, String>) -> Result<RepoLay
     // 只是读一个 config，算快操作
     let backends = repository_backends(path, &with_budget(options, Budget::Fast), Budget::Fast)?;
     let repository =
-        Repository::new(&repo_options(), &backends).map_err(|e| describe_error(&e))?;
+        Repository::new(&repo_options(), &backends)?;
 
     let complete = repository
-        .config_id()
-        .map_err(|e| describe_error(&e))?
+        .config_id()?
         .is_some();
     Ok(RepoLayout {
         config: complete,
@@ -884,7 +863,7 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     path: JString<'local>,
 ) -> jint {
     let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
-        let value: String = env.get_string(&path)?.into();
+        let value = path.try_to_string(&env)?;
 
         if let Ok(mut guard) = CACHE_DIR.lock() {
             *guard = if value.is_empty() {
@@ -906,31 +885,18 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
 /// 响应：`{"ok":true,"snapshots":[{"id","label","tags","time","description"}]}`
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeListSnapshots<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
-    let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
-        let ptr = env.get_direct_buffer_address(&buffer)?;
-        let capacity = env.get_direct_buffer_capacity(&buffer)?;
-
-        if ptr.is_null() || capacity <= 4 {
-            return Ok(2);
-        }
-
-        Ok(handle_list(ptr, capacity))
-    });
-
-    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    run_simple(env, buffer, handle_list)
 }
 
 fn handle_list(ptr: *mut u8, capacity: usize) -> jint {
-    let request = match read_frame_at(ptr, capacity, 0)
-        .and_then(|bytes| serde_json::from_slice::<ListRequest>(&bytes).map_err(|e| Failure::app(e.to_string())))
-    {
+    let request: ListRequest = match read_request(ptr, capacity) {
         Ok(request) => request,
         Err(message) => {
-            write_list_response(ptr, capacity, ListResponse::err(message));
+            write_json(ptr, capacity, &ListResponse::err(message));
             return 1;
         }
     };
@@ -947,18 +913,14 @@ fn handle_list(ptr: *mut u8, capacity: usize) -> jint {
                         break;
                     }
                     Ok(_) if snapshots.is_empty() => {
-                        write_list_response(ptr, capacity, ListResponse::ok(Vec::new()));
+                        write_json(ptr, capacity, &ListResponse::ok(Vec::new()));
                         break;
                     }
                     Ok(_) => {
                         snapshots.pop();
                     }
                     Err(_) => {
-                        write_list_response(
-                            ptr,
-                            capacity,
-                            ListResponse::err("序列化快照失败"),
-                        );
+                        write_json(ptr, capacity, &ListResponse::err("序列化快照失败"));
                         break;
                     }
                 }
@@ -966,7 +928,7 @@ fn handle_list(ptr: *mut u8, capacity: usize) -> jint {
             0
         }
         Err(failure) => {
-            write_list_response(ptr, capacity, ListResponse::err(failure));
+            write_json(ptr, capacity, &ListResponse::err(failure));
             1
         }
     }
@@ -1349,7 +1311,7 @@ struct LocalWriteBackend {
 
 impl LocalWriteBackend {
     fn new(root: &str, options: BTreeMap<String, String>) -> Result<Self, Failure> {
-        let inner = LocalBackend::new(root, options).map_err(|e| describe_error(&e))?;
+        let inner = LocalBackend::new(root, options)?;
         Ok(Self {
             root: PathBuf::from(root),
             inner,
@@ -2214,17 +2176,8 @@ fn repository_backends(
         if remote { REMOTE_WINDOW } else { LOCAL_WINDOW },
     );
 
-    let mut effective = location.to_string();
     let mut backend_options = options.clone();
-
-    if location.starts_with("remote:") {
-        // rest_url 由主进程向 RcloneService.ensureServe 临时取回，含本次会话的
-        // 随机 token 与端口；这里只做字符串拼接，不再加载或调用 librclone。
-        let url = backend_options
-            .remove("rest_url")
-            .ok_or_else(|| Failure::app("缺少远程服务地址"))?;
-        effective = format!("rest:{url}");
-    }
+    let effective = effective_location(location, &mut backend_options)?;
 
     // 本地仓库换成自己的写后端：读写仍然全交给 rustic 的 LocalBackend，只把写文件前
     // 那次多余的 `set_len` 去掉（原因见 LocalWriteBackend）。远程仓库照旧走
@@ -2240,11 +2193,7 @@ fn repository_backends(
         ));
     }
 
-    let backends = BackendOptions::default()
-        .repository(effective.as_str())
-        .options(backend_options)
-        .to_backends()
-        .map_err(|e| describe_error(&e))?;
+    let backends = raw_backends(&effective, backend_options)?;
 
     // 只有远程仓库需要「错误一产生就送达」：本地仓库没有连接可断，
     // 包一层只是多一次间接调用。repo_hot 原样透传，不改写冷热分层语义。
@@ -2264,6 +2213,33 @@ fn repository_backends(
         Arc::new(PackCachingBackend::new(inner)),
         backends.repo_hot(),
     ))
+}
+
+/// 远程仓库把 `remote:` 换成 `rest:{rest_url}`（rest_url 由主进程向
+/// RcloneService.ensureServe 临时取回，含本次会话的随机 token 与端口；这里只做字符串拼接）。
+/// 本地仓库原样返回。
+fn effective_location(
+    location: &str,
+    options: &mut BTreeMap<String, String>,
+) -> Result<String, Failure> {
+    if !location.starts_with("remote:") {
+        return Ok(location.to_string());
+    }
+    let url = options
+        .remove("rest_url")
+        .ok_or_else(|| Failure::app("缺少远程服务地址"))?;
+    Ok(format!("rest:{url}"))
+}
+
+/// 按协议选项构造 rustic 后端（不挂缓存 / 错误上报层）。
+fn raw_backends(
+    effective: &str,
+    options: BTreeMap<String, String>,
+) -> Result<RepositoryBackends, Failure> {
+    Ok(BackendOptions::default()
+        .repository(effective)
+        .options(options)
+        .to_backends()?)
 }
 
 /// 远程操作的超时档位，同时决定 [RetryPolicy]：快档不重试，重档只重试连接类瞬时错误。
@@ -2320,64 +2296,112 @@ fn open_repo(
     let backends =
         repository_backends(&config.path, &with_budget(&config.options, budget), budget)?;
 
-    Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)
-        .map_err(|e| describe_error(&e))?
-        .open(&Credentials::password(&config.password))
-        .map_err(|e| describe_error(&e))
-}
-
-/// 缓存的仓库实例：同一时间只保留一个（应用只会打开一个仓库）。
-///
-/// `Repository<OpenStatus>` 里只有 config、派生好的密钥和 backend，
-/// **不含快照列表和索引**，所以仓库内容变了也不会读到旧数据 ——
-/// 快照列表另有 [SNAPSHOT_CACHE] 一层，那层按写操作和 TTL 自己失效。
-struct CachedRepo {
-    /// 仓库标识：路径 + 凭据代数（见 [repo_key]）。
-    key: String,
-    repo: Arc<Repository<rustic_core::OpenStatus>>,
-    last_used: Instant,
+    let repository = Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)?
+        .open(&Credentials::password(&config.password))?;
+    Ok(repository)
 }
 
 /// 空闲超过这个时间就丢掉缓存，避免长期占着远程连接（本地仓库只是省一次 scrypt）。
 const REPO_CACHE_IDLE: Duration = Duration::from_secs(600);
 
-static OPEN_REPO: Mutex<Option<CachedRepo>> = Mutex::new(None);
+/// 仓库缓存槽：同一时间只保留一个仓库实例（应用只会打开一个仓库）。
+///
+/// 键是 [repo_key]（路径 + 凭据代数）。`Repository` 本身不含快照列表和索引，
+/// 仓库内容变了不会从这里读到旧数据 —— 各层缓存由调用方在写操作后主动失效。
+struct RepoSlot<T> {
+    inner: Mutex<Option<SlotEntry<T>>>,
+}
+
+struct SlotEntry<T> {
+    key: String,
+    repo: Arc<T>,
+    last_used: Instant,
+}
+
+impl<T> RepoSlot<T> {
+    const fn new() -> Self {
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
+    /// 丢掉缓存：仓库内容变了 / 换仓库 / 备份失败时调。
+    fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = None;
+        }
+    }
+
+    /// 在已持有的锁上查缓存：命中就刷新时间并返回，否则顺手清掉过期条目。
+    fn take(guard: &mut Option<SlotEntry<T>>, key: &str) -> Option<Arc<T>> {
+        if let Some(entry) = guard.as_mut() {
+            if entry.key == key && entry.last_used.elapsed() < REPO_CACHE_IDLE {
+                entry.last_used = Instant::now();
+                return Some(entry.repo.clone());
+            }
+        }
+        *guard = None;
+        None
+    }
+
+    /// 命中缓存直接复用；未命中时**在锁外**打开仓库再写回。
+    fn get_or_open(
+        &self,
+        key: String,
+        open: impl FnOnce() -> Result<Arc<T>, Failure>,
+    ) -> Result<Arc<T>, Failure> {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(repo) = Self::take(&mut guard, &key) {
+                return Ok(repo);
+            }
+        }
+
+        let repo = open()?;
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(SlotEntry {
+                key,
+                repo: repo.clone(),
+                last_used: Instant::now(),
+            });
+        }
+        Ok(repo)
+    }
+
+    /// 和 [Self::get_or_open] 一样，但整段持锁：并发进来只打开一次，后来者等同一份结果。
+    fn get_or_open_serialized(
+        &self,
+        key: String,
+        open: impl FnOnce() -> Result<Arc<T>, Failure>,
+    ) -> Result<Arc<T>, Failure> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(repo) = Self::take(&mut guard, &key) {
+            return Ok(repo);
+        }
+
+        let repo = open()?;
+        *guard = Some(SlotEntry {
+            key,
+            repo: repo.clone(),
+            last_used: Instant::now(),
+        });
+        Ok(repo)
+    }
+}
+
+/// `Repository<OpenStatus>` 里只有 config、派生好的密钥和 backend，
+/// **不含快照列表和索引**，所以仓库内容变了也不会读到旧数据 ——
+/// 快照列表另有 [SNAPSHOT_CACHE] 一层，那层按写操作和 TTL 自己失效。
+static OPEN_REPO: RepoSlot<Repository<rustic_core::OpenStatus>> = RepoSlot::new();
 
 fn clear_repo_cache() {
-    if let Ok(mut guard) = OPEN_REPO.lock() {
-        *guard = None;
-    }
+    OPEN_REPO.clear();
 }
 
 /// 取仓库：命中缓存就直接复用（省掉 scrypt 派生），否则打开并缓存。
 fn open_repo_cached() -> Result<Arc<Repository<rustic_core::OpenStatus>>, Failure> {
     let config = repo_config()?;
     let key = repo_key(&config);
-
-    if let Ok(mut guard) = OPEN_REPO.lock() {
-        let reusable = guard
-            .as_ref()
-            .is_some_and(|cached| cached.key == key && cached.last_used.elapsed() < REPO_CACHE_IDLE);
-
-        if reusable {
-            let cached = guard.as_mut().expect("checked above");
-            cached.last_used = Instant::now();
-            return Ok(cached.repo.clone());
-        }
-
-        // 换了仓库 / 密码，或者空闲太久
-        *guard = None;
-    }
-
-    let repo = Arc::new(open_repo(&config, Budget::Fast)?);
-    if let Ok(mut guard) = OPEN_REPO.lock() {
-        *guard = Some(CachedRepo {
-            key,
-            repo: repo.clone(),
-            last_used: Instant::now(),
-        });
-    }
-    Ok(repo)
+    OPEN_REPO.get_or_open(key, || Ok(Arc::new(open_repo(&config, Budget::Fast)?)))
 }
 
 /// 缓存里只留 UI 真用到的字段。
@@ -2509,18 +2533,19 @@ fn patch_snapshot_cache(old_ids: &[SnapshotId], new_snapshots: Vec<CachedSnapsho
     cached.fetched_at = Instant::now();
 }
 
+/// 完整 64 位 hex id：`Id` 的 Display 只有前 8 位，交给 rustic 按 id 查必须用完整值。
+fn full_hex_id(id: &SnapshotId) -> String {
+    id.to_hex().as_str().to_string()
+}
+
 /// 按 id 读回刚写的快照并转成缓存条目（只有几条，rustic 内部并行读）。
 fn read_snapshots_for_cache(
     repository: &Repository<rustic_core::OpenStatus>,
     ids: &[SnapshotId],
 ) -> Result<Vec<CachedSnapshot>, Failure> {
-    let hex_ids: Vec<String> = ids
-        .iter()
-        .map(|id| id.to_hex().as_str().to_string())
-        .collect();
+    let hex_ids: Vec<String> = ids.iter().map(full_hex_id).collect();
     let full = repository
-        .get_snapshots(&hex_ids)
-        .map_err(|e| describe_error(&e))?;
+        .get_snapshots(&hex_ids)?;
     Ok(full.iter().map(CachedSnapshot::from_file).collect())
 }
 
@@ -2540,7 +2565,7 @@ fn resolve_snapshot_ids(ids: &[String]) -> Vec<String> {
                 .iter()
                 .filter(|snap| snap.id.to_hex().as_str().starts_with(short.as_str()));
             match (matches.next(), matches.next()) {
-                (Some(snap), None) => snap.id.to_hex().as_str().to_string(),
+                (Some(snap), None) => full_hex_id(&snap.id),
                 _ => short.clone(),
             }
         })
@@ -2572,8 +2597,7 @@ fn rewrite_snapshots(
 ) -> Result<(), Failure> {
     let resolved = resolve_snapshot_ids(ids);
     let mut snapshots = repository
-        .get_snapshots(&resolved)
-        .map_err(|e| describe_error(&e))?;
+        .get_snapshots(&resolved)?;
     if snapshots.is_empty() {
         return Err(Failure::app("snapshot not found"));
     }
@@ -2586,10 +2610,9 @@ fn rewrite_snapshots(
 
     // save_snapshots 不返回新 id，在后端写文件时捕获
     let (saved, new_ids) = capture_snapshot_writes(|| repository.save_snapshots(snapshots));
-    saved.map_err(|e| describe_error(&e))?;
+    saved?;
     repository
-        .delete_snapshots(&old_ids)
-        .map_err(|e| describe_error(&e))?;
+        .delete_snapshots(&old_ids)?;
     replace_cached_snapshots(repository, &old_ids, &new_ids);
     Ok(())
 }
@@ -2599,22 +2622,13 @@ fn rewrite_snapshots(
 /// 远程实测开仓库 ~0.6s、列目录 ~1.4s（往返多），串行要 2s，并行只等慢的那一笔。
 fn early_snapshot_ids(config: &RepoConfig) -> Result<Vec<SnapshotId>, Failure> {
     let mut options = with_budget(&config.options, Budget::Fast);
-    let url = options
-        .remove("rest_url")
-        .ok_or_else(|| Failure::app("缺少远程服务地址"))?;
-    let effective = format!("rest:{url}");
-    let backends = BackendOptions::default()
-        .repository(effective.as_str())
-        .options(options)
-        .to_backends()
-        .map_err(|e| describe_error(&e))?;
+    let effective = effective_location(&config.path, &mut options)?;
+    let backends = raw_backends(&effective, options)?;
     let inner: Arc<dyn WriteBackend> = Arc::new(ErrorReportingBackend::new(
         backends.repository(),
         RetryPolicy::of(Budget::Fast),
     ));
-    let ids = inner
-        .list(FileType::Snapshot)
-        .map_err(|e| describe_error(&e))?;
+    let ids = inner.list(FileType::Snapshot)?;
     Ok(ids.into_iter().map(SnapshotId::from).collect())
 }
 
@@ -2658,20 +2672,15 @@ fn load_all_snapshots() -> Result<Arc<Vec<CachedSnapshot>>, Failure> {
         let open_ms = open_started.elapsed().as_millis();
         let list_started = Instant::now();
         let ids = repository
-            .list::<SnapshotId>()
-            .map_err(|e| describe_error(&e))?
+            .list::<SnapshotId>()?
             .collect::<Vec<_>>();
         (repository, ids, open_ms, list_started.elapsed().as_millis())
     };
 
     let read_started = Instant::now();
-    let hex_ids: Vec<String> = ids
-        .iter()
-        .map(|id| id.to_hex().as_str().to_string())
-        .collect();
+    let hex_ids: Vec<String> = ids.iter().map(full_hex_id).collect();
     let full = repository
-        .get_snapshots(&hex_ids)
-        .map_err(|e| describe_error(&e))?;
+        .get_snapshots(&hex_ids)?;
     let read_ms = read_started.elapsed().as_millis();
     let snapshots = full
         .iter()
@@ -2713,19 +2722,11 @@ fn load_all_snapshots() -> Result<Arc<Vec<CachedSnapshot>>, Failure> {
 ///
 /// 索引只在写操作（备份 / 删除快照 / 整理仓库）之后才会变，所以那几处会主动失效。
 /// 快照列表走单独的 [SNAPSHOT_CACHE]，同样在那些地方失效，不会读到旧数据。
-struct CachedIndexedRepo {
-    key: String,
-    repo: Arc<Repository<rustic_core::IndexedFullStatus>>,
-    last_used: Instant,
-}
-
-static OPEN_INDEXED: Mutex<Option<CachedIndexedRepo>> = Mutex::new(None);
+static OPEN_INDEXED: RepoSlot<Repository<rustic_core::IndexedFullStatus>> = RepoSlot::new();
 
 /// 丢掉索引缓存：仓库内容变了（备份 / 删除 / 整理）之后必须调。
 fn invalidate_indexed_repo() {
-    if let Ok(mut guard) = OPEN_INDEXED.lock() {
-        *guard = None;
-    }
+    OPEN_INDEXED.clear();
 }
 
 /// 取「已建索引」的仓库：命中缓存直接复用，省掉 scrypt 派生和读索引。
@@ -2738,28 +2739,9 @@ fn open_indexed_repo_cached() -> Result<Arc<Repository<rustic_core::IndexedFullS
     //
     // 不能用 [open_repo_cached] 那份：它是 `Budget::Fast`，恢复必须 `Budget::Bulk`。
     // 预算跟着仓库走，混用等于把恢复的超时降级。
-    let mut guard = OPEN_INDEXED.lock().unwrap_or_else(|e| e.into_inner());
-
-    if let Some(cached) = guard.as_mut() {
-        if cached.key == key && cached.last_used.elapsed() < REPO_CACHE_IDLE {
-            cached.last_used = Instant::now();
-            return Ok(cached.repo.clone());
-        }
-    }
-    // 换了仓库 / 密码，或者空闲太久
-    *guard = None;
-
-    let repo = Arc::new(
-        open_repo(&config, Budget::Bulk)?
-            .to_indexed()
-            .map_err(|e| describe_error(&e))?,
-    );
-    *guard = Some(CachedIndexedRepo {
-        key,
-        repo: repo.clone(),
-        last_used: Instant::now(),
-    });
-    Ok(repo)
+    OPEN_INDEXED.get_or_open_serialized(key, || {
+        Ok(Arc::new(open_repo(&config, Budget::Bulk)?.to_indexed()?))
+    })
 }
 
 /// 预热「已建索引」的仓库：把索引读进内存，恢复时就不用再等。
@@ -2788,19 +2770,11 @@ fn warm_indexed_repo() -> Result<(), Failure> {
 /// 为什么按批次隔离：仓库索引在备份过程中会变（新写入的 pack 会落成新的索引文件），
 /// 缓存的读索引看不到这些新 blob，跨批次复用会让「重复备份同一个应用」失去去重、
 /// 把数据再存一遍。所以只允许同批次内复用，批次一换立刻重开。
-struct CachedBackupRepo {
-    key: String,
-    repo: Arc<Repository<rustic_core::IndexedIdsStatus>>,
-    last_used: Instant,
-}
-
-static OPEN_BACKUP: Mutex<Option<CachedBackupRepo>> = Mutex::new(None);
+static OPEN_BACKUP: RepoSlot<Repository<rustic_core::IndexedIdsStatus>> = RepoSlot::new();
 
 /// 丢掉备份用的仓库缓存：备份失败、整理仓库、换仓库时都要调。
 fn invalidate_backup_repo() {
-    if let Ok(mut guard) = OPEN_BACKUP.lock() {
-        *guard = None;
-    }
+    OPEN_BACKUP.clear();
 }
 
 fn open_backup_repo_cached(
@@ -2812,69 +2786,16 @@ fn open_backup_repo_cached(
         Some(batch) if !batch.is_empty() => {
             format!("{}\0batch\0{batch}", repo_key(&config))
         }
-        _ => {
-            let backends = repository_backends(
-                &config.path,
-                &with_budget(&config.options, Budget::Bulk),
-                Budget::Bulk,
-            )?;
-            let repository =
-                Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)
-                    .map_err(|e| describe_error(&e))?;
-            return Ok(Arc::new(
-                repository
-                    .open(&Credentials::password(&config.password))
-                    .map_err(|e| describe_error(&e))?
-                    .to_indexed_ids()
-                    .map_err(|e| describe_error(&e))?,
-            ));
-        }
+        _ => return open_backup_repo(&config),
     };
-
-    if let Ok(mut guard) = OPEN_BACKUP.lock() {
-        let reusable = guard
-            .as_ref()
-            .is_some_and(|cached| cached.key == key && cached.last_used.elapsed() < REPO_CACHE_IDLE);
-
-        if reusable {
-            let cached = guard.as_mut().expect("checked above");
-            cached.last_used = Instant::now();
-            return Ok(cached.repo.clone());
-        }
-
-        *guard = None;
-    }
-
-    let backends = repository_backends(
-        &config.path,
-        &with_budget(&config.options, Budget::Bulk),
-        Budget::Bulk,
-    )?;
-    let repository = Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)
-        .map_err(|e| describe_error(&e))?;
-
-    let repo = Arc::new(
-        repository
-            .open(&Credentials::password(&config.password))
-            .map_err(|e| describe_error(&e))?
-            .to_indexed_ids()
-            .map_err(|e| describe_error(&e))?,
-    );
-
-    if let Ok(mut guard) = OPEN_BACKUP.lock() {
-        *guard = Some(CachedBackupRepo {
-            key,
-            repo: repo.clone(),
-            last_used: Instant::now(),
-        });
-    }
-    Ok(repo)
+    OPEN_BACKUP.get_or_open(key, || open_backup_repo(&config))
 }
 
-fn write_list_response(ptr: *mut u8, capacity: usize, response: ListResponse) {
-    if let Ok(json) = serde_json::to_vec(&response) {
-        write_frame_at(ptr, capacity, 0, &json);
-    }
+/// 打开带 id 索引的仓库（备份用）：和 [open_repo] 一样开仓库，只多一步 `to_indexed_ids`。
+fn open_backup_repo(
+    config: &RepoConfig,
+) -> Result<Arc<Repository<rustic_core::IndexedIdsStatus>>, Failure> {
+    Ok(Arc::new(open_repo(config, Budget::Bulk)?.to_indexed_ids()?))
 }
 
 /// 只回跳过几条、不回 id：几百个 id 会撑爆 64KB 的帧，上层只要知道有没有东西被留下。
@@ -2882,10 +2803,8 @@ fn write_list_response(ptr: *mut u8, capacity: usize, response: ListResponse) {
 struct DeleteResponse {
     ok: bool,
     skipped: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
+    #[serde(flatten)]
+    err: WireError,
 }
 
 impl DeleteResponse {
@@ -2893,8 +2812,7 @@ impl DeleteResponse {
         Self {
             ok: true,
             skipped,
-            error: None,
-            reason: None,
+            err: WireError::none(),
         }
     }
 
@@ -2902,15 +2820,8 @@ impl DeleteResponse {
         Self {
             ok: false,
             skipped: 0,
-            reason: failure.reason_wire(),
-            error: Some(failure.message),
+            err: failure.into(),
         }
-    }
-}
-
-fn write_delete_response(ptr: *mut u8, capacity: usize, response: DeleteResponse) {
-    if let Ok(json) = serde_json::to_vec(&response) {
-        write_frame_at(ptr, capacity, 0, &json);
     }
 }
 
@@ -2985,10 +2896,8 @@ struct PackageOverview {
 struct OverviewResponse {
     ok: bool,
     packages: Vec<PackageOverview>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
+    #[serde(flatten)]
+    err: WireError,
 }
 
 /// 快照属于哪一次备份：取 tag 里的时间戳，解析不出来按 0 处理（本应用写出的快照恒带）。
@@ -3099,12 +3008,6 @@ fn build_overview() -> Result<Vec<PackageOverview>, Failure> {
     Ok(result)
 }
 
-fn write_overview_response(ptr: *mut u8, capacity: usize, response: OverviewResponse) {
-    if let Ok(json) = serde_json::to_vec(&response) {
-        write_frame_at(ptr, capacity, 0, &json);
-    }
-}
-
 /// `RusticServer.nativeOverview(buffer: ByteBuffer): Int`
 ///
 /// 一次拿到所有包的备份概况：每个包一条，只带最近一次备份的快照。
@@ -3118,29 +3021,19 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     run_simple(env, buffer, |ptr, capacity| {
         match build_overview() {
             Ok(packages) => {
-                write_overview_response(
-                    ptr,
-                    capacity,
-                    OverviewResponse {
-                        ok: true,
-                        packages,
-                        error: None,
-                        reason: None,
-                    },
-                );
+                write_json(ptr, capacity, &OverviewResponse {
+                    ok: true,
+                    packages,
+                    err: WireError::none(),
+                });
                 0
             }
             Err(failure) => {
-                write_overview_response(
-                    ptr,
-                    capacity,
-                    OverviewResponse {
-                        ok: false,
-                        packages: Vec::new(),
-                        reason: failure.reason_wire(),
-                        error: Some(failure.message),
-                    },
-                );
+                write_json(ptr, capacity, &OverviewResponse {
+                    ok: false,
+                    packages: Vec::new(),
+                    err: failure.into(),
+                });
                 1
             }
         }
@@ -3152,45 +3045,13 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
 /// 请求：`{"ids":["..."],"description":"..."|null}`
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeUpdateDescription<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
-    let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
-        let ptr = env.get_direct_buffer_address(&buffer)?;
-        let capacity = env.get_direct_buffer_capacity(&buffer)?;
-
-        if ptr.is_null() || capacity <= 4 {
-            return Ok(2);
-        }
-
-        Ok(handle_update_description(ptr, capacity))
-    });
-
-    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
-}
-
-fn handle_update_description(ptr: *mut u8, capacity: usize) -> jint {
-    let request = match read_frame_at(ptr, capacity, 0).and_then(|bytes| {
-        serde_json::from_slice::<UpdateDescriptionRequest>(&bytes).map_err(|e| Failure::app(e.to_string()))
-    }) {
-        Ok(request) => request,
-        Err(message) => {
-            write_response(ptr, capacity, &BridgeResponse::err(message));
-            return 1;
-        }
-    };
-
-    match update_descriptions(&request) {
-        Ok(()) => {
-            write_response(ptr, capacity, &BridgeResponse::ok());
-            0
-        }
-        Err(message) => {
-            write_response(ptr, capacity, &BridgeResponse::err(message));
-            1
-        }
-    }
+    run_simple(env, buffer, |ptr, capacity| {
+        handle_json_request(ptr, capacity, update_descriptions)
+    })
 }
 
 fn update_descriptions(request: &UpdateDescriptionRequest) -> Result<(), Failure> {
@@ -3227,45 +3088,13 @@ fn update_descriptions(request: &UpdateDescriptionRequest) -> Result<(), Failure
 /// 请求：`{"ids":["..."],"locked":true|false}`
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeSetSnapshotLock<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
-    let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
-        let ptr = env.get_direct_buffer_address(&buffer)?;
-        let capacity = env.get_direct_buffer_capacity(&buffer)?;
-
-        if ptr.is_null() || capacity <= 4 {
-            return Ok(2);
-        }
-
-        Ok(handle_set_lock(ptr, capacity))
-    });
-
-    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
-}
-
-fn handle_set_lock(ptr: *mut u8, capacity: usize) -> jint {
-    let request = match read_frame_at(ptr, capacity, 0).and_then(|bytes| {
-        serde_json::from_slice::<SetLockRequest>(&bytes).map_err(|e| Failure::app(e.to_string()))
-    }) {
-        Ok(request) => request,
-        Err(message) => {
-            write_response(ptr, capacity, &BridgeResponse::err(message));
-            return 1;
-        }
-    };
-
-    match set_snapshot_lock(&request) {
-        Ok(()) => {
-            write_response(ptr, capacity, &BridgeResponse::ok());
-            0
-        }
-        Err(message) => {
-            write_response(ptr, capacity, &BridgeResponse::err(message));
-            1
-        }
-    }
+    run_simple(env, buffer, |ptr, capacity| {
+        handle_json_request(ptr, capacity, set_snapshot_lock)
+    })
 }
 
 /// 打上 / 摘掉「永不删除」标记。和改备注同一条路：id 是内容哈希，只能存新删旧；
@@ -3319,6 +3148,42 @@ fn run_simple<'local>(
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+/// 读一帧并反序列化成请求；失败返回错误文案。
+fn read_request<Req: DeserializeOwned>(ptr: *mut u8, capacity: usize) -> Result<Req, String> {
+    let bytes = read_frame_at(ptr, capacity, 0).map_err(|failure| failure.message)?;
+    serde_json::from_slice::<Req>(&bytes).map_err(|error| error.to_string())
+}
+
+/// 写回 `{ok}` / `{ok:false,error}` 响应并给出 JNI 返回值（0 成功 / 1 失败）。
+fn respond(ptr: *mut u8, capacity: usize, result: Result<(), Failure>) -> jint {
+    match result {
+        Ok(()) => {
+            write_json(ptr, capacity, &BridgeResponse::ok());
+            0
+        }
+        Err(failure) => {
+            write_json(ptr, capacity, &BridgeResponse::err(failure));
+            1
+        }
+    }
+}
+
+/// 读帧 → 反序列化 → 执行 → 写回 `{ok}` / `{ok:false,error}`，简单请求共用。
+fn handle_json_request<Req: DeserializeOwned>(
+    ptr: *mut u8,
+    capacity: usize,
+    run: impl FnOnce(&Req) -> Result<(), Failure>,
+) -> jint {
+    let request: Req = match read_request(ptr, capacity) {
+        Ok(request) => request,
+        Err(message) => {
+            write_json(ptr, capacity, &BridgeResponse::err(message));
+            return 1;
+        }
+    };
+    respond(ptr, capacity, run(&request))
+}
+
 /// `RusticServer.nativeDeleteSnapshots(buffer: ByteBuffer): Int`
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeDeleteSnapshots<'local>(
@@ -3327,23 +3192,21 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     buffer: JByteBuffer<'local>,
 ) -> jint {
     run_simple(env, buffer, |ptr, capacity| {
-        let request = match read_frame_at(ptr, capacity, 0).and_then(|bytes| {
-            serde_json::from_slice::<DeleteRequest>(&bytes).map_err(|e| Failure::app(e.to_string()))
-        }) {
+        let request: DeleteRequest = match read_request(ptr, capacity) {
             Ok(request) => request,
             Err(message) => {
-                write_response(ptr, capacity, &BridgeResponse::err(message));
+                write_json(ptr, capacity, &BridgeResponse::err(message));
                 return 1;
             }
         };
 
         match delete_snapshots(&request) {
             Ok(skipped) => {
-                write_delete_response(ptr, capacity, DeleteResponse::ok(skipped));
+                write_json(ptr, capacity, &DeleteResponse::ok(skipped));
                 0
             }
             Err(failure) => {
-                write_delete_response(ptr, capacity, DeleteResponse::err(failure));
+                write_json(ptr, capacity, &DeleteResponse::err(failure));
                 1
             }
         }
@@ -3371,8 +3234,7 @@ fn delete_snapshots(request: &DeleteRequest) -> Result<u32, Failure> {
         let mut skipped = 0u32;
         let resolved = resolve_snapshot_ids(&request.ids);
         let ids = repository
-            .get_snapshots(&resolved)
-            .map_err(|e| describe_error(&e))?
+            .get_snapshots(&resolved)?
             .into_iter()
             .filter_map(|snap| {
                 if is_locked(&snap) {
@@ -3386,8 +3248,7 @@ fn delete_snapshots(request: &DeleteRequest) -> Result<u32, Failure> {
 
         if !ids.is_empty() {
             repository
-                .delete_snapshots(&ids)
-                .map_err(|e| describe_error(&e))?;
+                .delete_snapshots(&ids)?;
             patch_snapshot_cache(&ids, Vec::new());
         }
         Ok(skipped)
@@ -3407,10 +3268,8 @@ fn delete_snapshots(request: &DeleteRequest) -> Result<u32, Failure> {
 struct CleanupResponse {
     ok: bool,
     removed: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
+    #[serde(flatten)]
+    err: WireError,
 }
 
 /// 删掉「备份已经清空、但 `包名:icon` 还留着」的图标快照。
@@ -3458,24 +3317,15 @@ fn clean_orphan_icons() -> Result<u32, Failure> {
     let removed = orphan_ids.len() as u32;
     bump_snapshot_generation();
     let repository = open_repo_cached()?;
-    if let Err(failure) = repository
-        .delete_snapshots(&orphan_ids)
-        .map_err(|e| describe_error(&e))
-    {
+    if let Err(error) = repository.delete_snapshots(&orphan_ids) {
         invalidate_snapshot_cache();
-        return Err(failure);
+        return Err(error.into());
     }
 
     invalidate_indexed_repo();
     // 只摘掉删掉的图标条目
     patch_snapshot_cache(&orphan_ids, Vec::new());
     Ok(removed)
-}
-
-fn write_cleanup_response(ptr: *mut u8, capacity: usize, response: CleanupResponse) {
-    if let Ok(json) = serde_json::to_vec(&response) {
-        write_frame_at(ptr, capacity, 0, &json);
-    }
 }
 
 /// `RusticServer.nativeCleanOrphanIcons(buffer: ByteBuffer): Int`
@@ -3488,29 +3338,19 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     run_simple(env, buffer, |ptr, capacity| {
         match clean_orphan_icons() {
             Ok(removed) => {
-                write_cleanup_response(
-                    ptr,
-                    capacity,
-                    CleanupResponse {
-                        ok: true,
-                        removed,
-                        error: None,
-                        reason: None,
-                    },
-                );
+                write_json(ptr, capacity, &CleanupResponse {
+                    ok: true,
+                    removed,
+                    err: WireError::none(),
+                });
                 0
             }
             Err(failure) => {
-                write_cleanup_response(
-                    ptr,
-                    capacity,
-                    CleanupResponse {
-                        ok: false,
-                        removed: 0,
-                        reason: failure.reason_wire(),
-                        error: Some(failure.message),
-                    },
-                );
+                write_json(ptr, capacity, &CleanupResponse {
+                    ok: false,
+                    removed: 0,
+                    err: failure.into(),
+                });
                 1
             }
         }
@@ -3526,18 +3366,7 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
-    run_simple(env, buffer, |ptr, capacity| {
-        match prune_repo() {
-            Ok(()) => {
-                write_response(ptr, capacity, &BridgeResponse::ok());
-                0
-            }
-            Err(message) => {
-                write_response(ptr, capacity, &BridgeResponse::err(message));
-                1
-            }
-        }
-    })
+    run_simple(env, buffer, |ptr, capacity| respond(ptr, capacity, prune_repo()))
 }
 
 /// 整理仓库的固定参数。
@@ -3568,8 +3397,7 @@ fn prune_repo() -> Result<(), Failure> {
     let options = prune_options();
 
     let plan = repository
-        .prune_plan(&options)
-        .map_err(|e| describe_error(&e))?;
+        .prune_plan(&options)?;
 
     let result = repository
         .prune(&options, plan)
@@ -3591,8 +3419,7 @@ fn prune_estimate() -> Result<u64, Failure> {
 
     let options = prune_options();
     let plan = repository
-        .prune_plan(&options)
-        .map_err(|e| describe_error(&e))?;
+        .prune_plan(&options)?;
 
     let stats = &plan.stats;
     let blobs = stats.size_sum();
@@ -3607,10 +3434,8 @@ fn prune_estimate() -> Result<u64, Failure> {
 struct EstimateResponse {
     ok: bool,
     bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
+    #[serde(flatten)]
+    err: WireError,
 }
 
 fn write_estimate(ptr: *mut u8, capacity: usize, result: Result<u64, Failure>) {
@@ -3618,20 +3443,15 @@ fn write_estimate(ptr: *mut u8, capacity: usize, result: Result<u64, Failure>) {
         Ok(bytes) => EstimateResponse {
             ok: true,
             bytes,
-            error: None,
-            reason: None,
+            err: WireError::none(),
         },
         Err(failure) => EstimateResponse {
             ok: false,
             bytes: 0,
-            reason: failure.reason_wire(),
-            error: Some(failure.message),
+            err: failure.into(),
         },
     };
-
-    if let Ok(bytes) = serde_json::to_vec(&response) {
-        write_frame_at(ptr, capacity, 0, &bytes);
-    }
+    write_json(ptr, capacity, &response);
 }
 
 /// `RusticServer.nativePruneEstimate(buffer: ByteBuffer): Int`
@@ -3667,24 +3487,7 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
-    run_simple(env, buffer, |ptr, capacity| {
-        match warm_indexed_repo() {
-            Ok(()) => {
-                write_bridge_response(ptr, capacity, BridgeResponse::ok());
-                0
-            }
-            Err(failure) => {
-                write_bridge_response(ptr, capacity, BridgeResponse::err(failure));
-                1
-            }
-        }
-    })
-}
-
-fn write_bridge_response(ptr: *mut u8, capacity: usize, response: BridgeResponse) {
-    if let Ok(json) = serde_json::to_vec(&response) {
-        write_frame_at(ptr, capacity, 0, &json);
-    }
+    run_simple(env, buffer, |ptr, capacity| respond(ptr, capacity, warm_indexed_repo()))
 }
 
 /// `RusticServer.nativeRestore(buffer: ByteBuffer): Int`
@@ -3695,31 +3498,12 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     buffer: JByteBuffer<'local>,
 ) -> jint {
     run_simple(env, buffer, |ptr, capacity| {
-        let request = match read_frame_at(ptr, capacity, 0).and_then(|bytes| {
-            serde_json::from_slice::<RestoreRequest>(&bytes).map_err(|e| Failure::app(e.to_string()))
-        }) {
-            Ok(request) => request,
-            Err(message) => {
-                write_response(ptr, capacity, &BridgeResponse::err(message));
-                return 1;
-            }
-        };
-
-        // 进度端由 root 侧 Kotlin 在整笔恢复开始前安装（nativeSetProgress），
-        // 恢复的步骤状态也由它编排（权限 / 系统数据不是 rustic 干的）
-        set_current_stage("");
-        let result = restore_snapshots(&request);
-
-        match result {
-            Ok(()) => {
-                write_response(ptr, capacity, &BridgeResponse::ok());
-                0
-            }
-            Err(message) => {
-                write_response(ptr, capacity, &BridgeResponse::err(message));
-                1
-            }
-        }
+        handle_json_request(ptr, capacity, |request: &RestoreRequest| {
+            // 进度端由 root 侧 Kotlin 在整笔恢复开始前安装（nativeSetProgress），
+            // 恢复的步骤状态也由它编排（权限 / 系统数据不是 rustic 干的）
+            set_current_stage("");
+            restore_snapshots(request)
+        })
     })
 }
 
@@ -3794,8 +3578,7 @@ fn snapshot_tree<S: rustic_core::IndexedFull + Sync>(
     }
 
     let snapshot = repository
-        .get_snapshots(&[id])
-        .map_err(|e| describe_error(&e))?
+        .get_snapshots(&[id])?
         .into_iter()
         .next()
         .ok_or_else(|| Failure::app(format!("备份里没有这个快照：{id}")))?;
@@ -4233,12 +4016,10 @@ fn read_blob<S: rustic_core::IndexedFull + Sync>(
     // 闸门一直握到读完：解密和解压也算在飞里，它们同样吃 CPU 和内存。
     // 整个恢复只有这一个地方真正发起读请求，所以这里是唯一需要卡的口子。
     let _permit = RESTORE_BLOB_GATE.acquire();
-    repository
-        .get_blob_cached(
-            &rustic_core::BlobId::from(*id),
-            rustic_core::repofile::BlobType::Data,
-        )
-        .map_err(|e| describe_error(&e))
+    Ok(repository.get_blob_cached(
+        &rustic_core::BlobId::from(*id),
+        rustic_core::repofile::BlobType::Data,
+    )?)
 }
 
 /// 一遍遍历索引得到的全部先验知识。
@@ -4458,15 +4239,13 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
 
         // 空路径就是快照根节点
         let root = repository
-            .node_from_path(tree, std::path::Path::new(""))
-            .map_err(|e| describe_error(&e))?;
+            .node_from_path(tree, std::path::Path::new(""))?;
 
         let streamer = repository
-            .ls(&root, &LsOptions::default())
-            .map_err(|e| describe_error(&e))?;
+            .ls(&root, &LsOptions::default())?;
 
         for entry in streamer {
-            let (path, node) = entry.map_err(|e| describe_error(&e))?;
+            let (path, node) = entry?;
             if path.as_os_str().is_empty() {
                 continue;
             }
@@ -4865,7 +4644,7 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     stages: JString<'local>,
 ) -> jint {
     let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
-        let stages: String = env.get_string(&stages)?.into();
+        let stages = stages.try_to_string(&env)?;
 
         // 兜住漏调 nativeClearProgress 的异常路径；旧映射由 ProgressMapping::drop 还回去。
         clear_active_progress();
@@ -4922,9 +4701,9 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     reason: JString<'local>,
 ) -> jint {
     let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
-        let stage: String = env.get_string(&stage)?.into();
-        let state: String = env.get_string(&state)?.into();
-        let reason: String = env.get_string(&reason)?.into();
+        let stage = stage.try_to_string(&env)?;
+        let state = state.try_to_string(&env)?;
+        let reason = reason.try_to_string(&env)?;
         clean_progress(|ctx| ctx.emit_state(&stage, &state, &reason));
         Ok(0)
     });
@@ -4948,53 +4727,19 @@ fn clean_progress(f: impl FnOnce(&ProgressCtx)) {
 /// 返回 0 成功，1 业务失败，2 共享内存不可用。
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeBackup<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
-    let outcome = env.with_env(|env| -> Result<jint, jni::errors::Error> {
-        let ptr = env.get_direct_buffer_address(&buffer)?;
-        let capacity = env.get_direct_buffer_capacity(&buffer)?;
-
-        if ptr.is_null() || capacity <= 4 {
-            return Ok(2);
-        }
-
-        Ok(handle_backup(ptr, capacity))
-    });
-
-    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
-}
-
-fn handle_backup(ptr: *mut u8, capacity: usize) -> jint {
-    let request = match read_frame_at(ptr, capacity, 0)
-        .and_then(|bytes| serde_json::from_slice::<BackupRequest>(&bytes).map_err(|e| Failure::app(e.to_string())))
-    {
-        Ok(request) => request,
-        Err(message) => {
-            write_response(ptr, capacity, &BridgeResponse::err(message));
-            return 1;
-        }
-    };
-
-    let progress = active_or_detached_progress();
-
-    // 进度端不在这里安装 / 清理：root 侧 Kotlin 在整笔操作前调 nativeSetProgress，
-    // 结束时调 nativeClearProgress（恢复流程的步骤状态是 Kotlin 编排的，
-    // 也要用同一个进度端）。没安装就是「这次没有实时进度」，备份照跑。
-    set_current_stage("");
-    let result = backup_repo(&request, progress);
-
-    match result {
-        Ok(()) => {
-            write_response(ptr, capacity, &BridgeResponse::ok());
-            0
-        }
-        Err(message) => {
-            write_response(ptr, capacity, &BridgeResponse::err(message));
-            1
-        }
-    }
+    run_simple(env, buffer, |ptr, capacity| {
+        handle_json_request(ptr, capacity, |request: &BackupRequest| {
+            // 进度端不在这里安装 / 清理：root 侧 Kotlin 在整笔操作前调 nativeSetProgress，
+            // 结束时调 nativeClearProgress（恢复流程的步骤状态是 Kotlin 编排的，
+            // 也要用同一个进度端）。没安装就是「这次没有实时进度」，备份照跑。
+            set_current_stage("");
+            backup_repo(request, active_or_detached_progress())
+        })
+    })
 }
 
 fn backup_repo(request: &BackupRequest, progress: Arc<ProgressCtx>) -> Result<(), Failure> {
@@ -5069,8 +4814,7 @@ fn backup_items(
 
         snapshot_options.description.clone_from(&item.description);
 
-        let snapshot = SnapshotFile::from_options(&snapshot_options)
-            .map_err(|e| describe_error(&e))?;
+        let snapshot = SnapshotFile::from_options(&snapshot_options)?;
 
         let mut backup_options = BackupOptions::default();
         backup_options.as_path = item.as_path.as_ref().map(PathBuf::from);
@@ -5473,8 +5217,9 @@ fn write_frame_at(ptr: *mut u8, capacity: usize, offset: usize, bytes: &[u8]) {
     }
 }
 
-fn write_response(ptr: *mut u8, capacity: usize, response: &BridgeResponse) {
-    if let Ok(json) = serde_json::to_vec(response) {
+/// 把响应序列化成一帧写回缓冲区。
+fn write_json<T: Serialize>(ptr: *mut u8, capacity: usize, value: &T) {
+    if let Ok(json) = serde_json::to_vec(value) {
         write_frame_at(ptr, capacity, 0, &json);
     }
 }
