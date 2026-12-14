@@ -176,6 +176,7 @@ class BackupUseCaseTest {
 
         override suspend fun loadIcon(packageName: String): Result<ByteArray> = TODO()
         override suspend fun systemDataCounts(): Map<SnapshotKind, Int> = TODO()
+        override suspend fun warmUp(): Result<Unit> = Result.success(Unit)
     }
 
     // ==================== 造数据 ====================

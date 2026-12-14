@@ -488,6 +488,13 @@ class MainViewModel(
                     }
                 }
                 val overview = overviewResult.getOrElse { emptyList() }
+
+                // 概况读到了就说明仓库连得通：顺手把索引读进内存。恢复要按包内偏移随机
+                // 取块，必须先把**全部**索引读进来（实测 1.6 秒），否则那 1.6 秒就落在
+                // 「点了恢复、进度条动之前」。失败忽略 —— 真恢复时会自己读一遍，只是慢点。
+                if (overviewResult.isSuccess) {
+                    viewModelScope.launch { runCatching { reader.warmUp() } }
+                }
                 val installedNames = installed.mapTo(HashSet()) { it.packageName }
                 val merged = installed + reader.backupApps(userId, overview)
                     .filter { it.packageName !in installedNames }

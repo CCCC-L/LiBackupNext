@@ -66,4 +66,15 @@ interface RepoReader {
      * @param packageName 传 null 表示要全部快照
      */
     suspend fun listSnapshots(packageName: String? = null): Result<List<BackupSnapshot>>
+
+    /**
+     * 预热仓库索引：让后面那次恢复不用再等它（实测省 1.6 秒）。
+     *
+     * 恢复要按包内偏移随机取块，必须先把**全部**索引读进内存才能算「这个块在哪个包、
+     * 包内第几个字节」。这一步和具体恢复哪个应用无关，所以在用户还在挑应用的时候就
+     * 可以做完 —— 恢复时那 1.6 秒的「点了没反应」就是这么来的。
+     *
+     * 幂等、无副作用，失败可以直接忽略（真恢复的时候会自己读一遍）。
+     */
+    suspend fun warmUp(): Result<Unit>
 }

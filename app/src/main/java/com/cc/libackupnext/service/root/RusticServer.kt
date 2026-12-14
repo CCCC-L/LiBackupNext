@@ -111,6 +111,14 @@ object RusticServer {
     private external fun nativeRestore(buffer: ByteBuffer): Int
 
     /**
+     * 预热仓库索引：把索引读进内存，后面那次恢复就不用再等。
+     *
+     * 索引和具体恢复哪个应用无关，所以可以在用户还在挑应用的时候就先读进来。
+     * 失败无所谓（下次恢复会自己读一遍），调用方按「没预热成」处理即可。
+     */
+    private external fun nativeWarmRepo(buffer: ByteBuffer): Int
+
+    /**
      * 安装这笔操作的进度区，直到 [nativeClearProgress]。
      *
      * 传 fd 而不是 `ByteBuffer`：映射由 Rust 自己 `mmap`、`munmap`。交给
@@ -293,6 +301,9 @@ object RusticServer {
         override fun cleanOrphanIcons(request: String): String =
             runQuery(request, ::nativeCleanOrphanIcons, "清理孤立图标失败")
 
+        override fun warmUp(request: String): String =
+            runSimple(request, ::nativeWarmRepo, "预热仓库失败")
+
         override fun updateDescription(request: String): String =
             runSimple(request, ::nativeUpdateDescription, "修改备注失败")
 
@@ -374,6 +385,10 @@ object RusticServer {
                     byKind[kind] = item.id
                 }
 
+                // 这次恢复会用到的全部快照 id：第一笔 native 调用就一次读完，后面几个
+                // kind 直接命中缓存 —— 否则每进一次 native 都要为元数据付一个往返（~500ms）
+                val allIds = byKind.values.toList()
+
                 // 目录恢复：把快照写回原路径的父目录，顶层目录名就是文件夹名。
                 byKind[SnapshotKind.DIR]?.let { id ->
                     emit(SnapshotKind.DIR, "running")
@@ -390,7 +405,8 @@ object RusticServer {
                         uid = uid,
                         gid = gid,
                         parentContext = true,
-                        dirMode = "2770"
+                        dirMode = "2770",
+                        siblings = allIds
                     )
                     if (error != null) {
                         emit(SnapshotKind.DIR, "failed")
@@ -412,7 +428,8 @@ object RusticServer {
                         id,
                         dir.absolutePath,
                         delete = false,
-                        stage = SnapshotKind.APK.key
+                        stage = SnapshotKind.APK.key,
+                        siblings = allIds
                     )
                     if (error.isNotBlank()) {
                         emit(SnapshotKind.APK, "failed")
@@ -449,7 +466,8 @@ object RusticServer {
                 byKind[SnapshotKind.PERMISSIONS]?.let { id ->
                     emit(SnapshotKind.PERMISSIONS, "running")
 
-                    val uid = appUid ?: packageUid(context, packageName, userId)
+                    // appUid 是在 APK 装完之后算的，这里不用再查一遍
+                    val uid = appUid
                     if (uid == null) {
                         emit(SnapshotKind.PERMISSIONS, "failed")
                         return "应用未安装，无法恢复数据"
@@ -508,7 +526,8 @@ object RusticServer {
                         delete = deleteFirst,
                         uid = appUid,
                         gid = spec.gid,
-                        dirMode = spec.dirMode
+                        dirMode = spec.dirMode,
+                        siblings = allIds
                     )
                     if (error != null) {
                         emit(kind, "failed")

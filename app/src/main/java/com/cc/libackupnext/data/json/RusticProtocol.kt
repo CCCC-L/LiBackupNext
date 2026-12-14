@@ -182,7 +182,14 @@ data class BackupItemDto(
 
 /** Rust 的 RestoreRequest / RestoreItem（单快照解包）。 */
 @Serializable
-data class RestoreTreeRequest(val items: List<RestoreTreeItem>)
+data class RestoreTreeRequest(
+    val items: List<RestoreTreeItem>,
+    /**
+     * 这一笔恢复会用到的**全部**快照 id：一次带下去，Rust 侧第一笔就并行读完，
+     * 后面几笔直接命中缓存，少付好几个往返（每读一次快照元数据 ~500 ms）。
+     */
+    val siblings: List<String> = emptyList()
+)
 
 @Serializable
 data class RestoreTreeItem(

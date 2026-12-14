@@ -117,6 +117,15 @@ interface IRusticService {
   String restoreSnapshots(String request, in SharedMemory progress);
 
   /**
+   * 预热仓库索引：把索引读进内存，让后面那次恢复不用再等（实测省 1.6 秒）。
+   * 失败不影响正确性 —— 真恢复时会自己读一遍。
+   *
+   * @param request 空请求 "{}"
+   * @return 成功返回空字符串；失败返回含 error / reason 的响应 JSON
+   */
+  String warmUp(String request);
+
+  /**
    * 系统数据（Wi-Fi / 联系人 / 通话记录）各有多少条，列表页副标题用。
    *
    * @return JSON：{ok:true, counts:{wifi:12, contacts:123, ...}}；读不到的类型不出现在 counts 里

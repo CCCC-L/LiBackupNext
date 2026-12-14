@@ -15,12 +15,12 @@
 //! 响应：`{"ok":true}` 或 `{"ok":false,"error":"..."}`
 //! 进度：`{"stage":"apk","done":123,"total":456,"finished":false}`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use jni::objects::{JByteBuffer, JObject, JString};
@@ -37,7 +37,7 @@ use rustic_core::repofile::{DeleteOption, SnapshotFile};
 use rustic_core::repofile::NodeType;
 use rustic_core::{LimitOption, PruneOptions};
 // ErrorReportingBackend 委托读写的类型。0.14 起 backend / id 是 pub(crate)，只能从根部导入。
-use rustic_core::{BytesList, FileType, Id, ReadBackend, WriteBackend};
+use rustic_core::{BytesList, FileType, Id, ReadBackend, TreeId, WriteBackend};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -259,16 +259,6 @@ pub extern "system" fn JNI_OnLoad(_vm: *mut c_void, _reserved: *mut c_void) -> j
     0x0001_0006 // JNI_VERSION_1_6
 }
 
-/// 进度区在共享内存里的起始位置。
-/// 请求 / 响应帧可用的大小。
-///
-/// 快照列表要一次性塞进响应里，一条约 200 字节；以前只有 64KB（约 320 条），
-/// 备份几次就会超，超了会被静默截断、客户端解析必然失败。
-const RESPONSE_AREA: usize = 512 * 1024;
-
-// 进度不再写在这块共享内存里：主进程单独建一块只放 stage 槽的内存，
-// 通过 nativeSetProgress 交进来（布局见 progress_slots）。这里只剩请求 / 响应。
-
 #[derive(Deserialize)]
 struct BackupRequest {
     items: Vec<BackupItem>,
@@ -368,6 +358,12 @@ struct RestoreItem {
 #[derive(Deserialize)]
 struct RestoreRequest {
     items: Vec<RestoreItem>,
+    /// 这一笔恢复会用到的**全部**快照 id（不只是 `items` 里那一条）。
+    ///
+    /// 恢复一个应用按 kind 分好几次进来，一次全读完（并行，读两个和读一个一样快），
+    /// 后面就都命中 [SNAPSHOT_TREES]，不用每笔再付一个往返。
+    #[serde(default)]
+    siblings: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -646,6 +642,8 @@ fn set_repo(path: &str, password: &str, options: BTreeMap<String, String>) {
     clear_repo_cache();
     invalidate_indexed_repo();
     invalidate_backup_repo();
+    // 包长表是上个仓库的，留着会让窗口收窄到错误的包尾
+    DATA_WINDOWS.forget_sizes();
 }
 
 fn repo_config() -> Result<RepoConfig, Failure> {
@@ -716,7 +714,7 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
 /// 请求 `{"path","options"}`，只查五类文件在不在，不需要密码、不打开仓库。
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeRepoLayout<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
@@ -986,6 +984,10 @@ fn list_snapshots(request: &ListRequest) -> Result<Vec<SnapshotInfo>, Failure> {
     };
     let filter_by_package = !request.package_name.is_empty();
 
+    // 列表页的 SnapshotFile 里就有 `tree`，顺手存进 [SNAPSHOT_TREES]：不存的话点恢复时
+    // [resolve_trees] 会把同一批快照文件再读一遍（实测 546 ms）。
+    let mut trees: Vec<(String, TreeId)> = Vec::new();
+
     // 带条件的查询：rustic 会在读取时就用 predicate 过滤，不用先全量拿到内存里
     let mut snapshots: Vec<SnapshotInfo> = repository
         .get_matching_snapshots(|snap| match &dir_label {
@@ -994,20 +996,30 @@ fn list_snapshots(request: &ListRequest) -> Result<Vec<SnapshotInfo>, Failure> {
         })
         .map_err(|e| describe_error(&e))?
         .into_iter()
-        .map(|snap| SnapshotInfo {
-            id: snap.id.to_string(),
-            label: snap.label.clone(),
-            tags: snap.tags.to_string(),
-            time: snap.time.timestamp().as_millisecond(),
-            size: snap
-                .summary
-                .as_ref()
-                .map(|summary| summary.total_bytes_processed)
-                .unwrap_or(0),
-            description: snap.description.clone(),
-            locked: is_locked(&snap),
+        .map(|snap| {
+            let id = snap.id.to_string();
+            // 收集发生在 truncate 之前：老快照也要能命中，用户恢复的未必是最新那条
+            trees.push((id.clone(), snap.tree));
+            SnapshotInfo {
+                id,
+                label: snap.label.clone(),
+                tags: snap.tags.to_string(),
+                time: snap.time.timestamp().as_millisecond(),
+                size: snap
+                    .summary
+                    .as_ref()
+                    .map(|summary| summary.total_bytes_processed)
+                    .unwrap_or(0),
+                description: snap.description.clone(),
+                locked: is_locked(&snap),
+            }
         })
         .collect();
+
+    let mut cache = SNAPSHOT_TREES.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, tree) in trees {
+        cache.insert(id, tree);
+    }
 
     // 新的在前。全量列表要够长，否则备份次数多了会把老快照截掉，
     // 备份数统计和「删除全部」都会不准；按包名查只需要很少几条。
@@ -1216,6 +1228,9 @@ impl ErrorReportingBackend {
         if self.reported.swap(true, Ordering::SeqCst) {
             return;
         }
+        // 这是整条链路上唯一会留下原始错误的地方：置 cancel 之后所有请求都被短路成
+        // "error sending request for url (cancelled)"，从那一刻起就再也看不出是谁先断的。
+        rust_log(5, &format!("远程仓库断开（{reason:?}）：{error}"));
         // 缓存的 Repository 握着这个实例，cancel 永不复位，先清掉。
         clear_repo_cache();
         invalidate_indexed_repo();
@@ -1480,6 +1495,682 @@ fn io_error_with(
     .attach_context("path", path.display().to_string())
 }
 
+// ==================== 目录遍历的整包读 ====================
+//
+// tree blob 在仓库里是**单独打包**的（rustic 给 `BlobType::Tree` 建了独立的 `Packer`），
+// 所以一个应用的目录往往只落在两三个包里 —— 微信 47669 个目录一共才 9.7 MB。
+// 但 `NodeStreamer` 是深度优先、**串行**的（上游源码里就留着 TODO 未并行）：每进一个
+// 子树一次 `read_partial`，47669 个目录 = 47669 次往返，按 40 ms 算是 31 分钟。
+//
+// `Tree` / `NodeStreamer` 都是 `pub(crate)`，换不掉遍历器，唯一能插手的是**读后端**：
+// 窗口内第一次碰到某个 pack 就整个拉进内存，之后同包的每一块都从内存切。
+// 窗口只在目录遍历期间打开，数据 blob 一个字节都不进这个缓存。
+
+/// 整包缓存的内存上限。
+///
+/// tree 包通常几 MB，一两个应用的树加起来也远到不了这里；真超了就把旧包清掉重来 ——
+/// 宁可多下几次，也不让一个畸形仓库把 `:root` 进程撑爆。
+const PACK_CACHE_LIMIT: u64 = 128 * 1024 * 1024;
+
+struct PackCache {
+    /// 只有恢复的目录遍历会打开它。关着的时候 `read_partial` 原样透传。
+    armed: AtomicBool,
+    packs: Mutex<BTreeMap<Id, Bytes>>,
+    bytes: AtomicU64,
+    /// 整包读一共发生过几次。读侧只多一次原子加，用来在测试里断言「这条路真的走了」。
+    full_reads: AtomicU64,
+}
+
+static PACK_CACHE: PackCache = PackCache::new();
+
+impl PackCache {
+    const fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            packs: Mutex::new(BTreeMap::new()),
+            bytes: AtomicU64::new(0),
+            full_reads: AtomicU64::new(0),
+        }
+    }
+
+    fn armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    /// 整包读一共发生过几次。读侧只多一次原子加，用来在测试里断言「这条路真的走了」。
+    #[cfg(test)]
+    fn full_reads(&self) -> u64 {
+        self.full_reads.load(Ordering::Relaxed)
+    }
+
+    /// 打开窗口，并返回一个「离开作用域自动关」的凭证。
+    fn arm(&self) -> PackCacheGuard<'_> {
+        self.clear();
+        self.armed.store(true, Ordering::Release);
+        PackCacheGuard(self)
+    }
+
+    fn clear(&self) {
+        let mut packs = self.packs.lock().unwrap_or_else(|e| e.into_inner());
+        packs.clear();
+        self.bytes.store(0, Ordering::Relaxed);
+    }
+
+    fn get(&self, id: &Id) -> Option<Bytes> {
+        let packs = self.packs.lock().unwrap_or_else(|e| e.into_inner());
+        packs.get(id).cloned()
+    }
+
+    /// 收下一个整包。超上限就先清空再收 —— 需要的只是「当前这个包」在缓存里。
+    fn put(&self, id: Id, pack: Bytes) {
+        let size = pack.len() as u64;
+        if size > PACK_CACHE_LIMIT {
+            return;
+        }
+        let mut packs = self.packs.lock().unwrap_or_else(|e| e.into_inner());
+        if self.bytes.load(Ordering::Relaxed) + size > PACK_CACHE_LIMIT {
+            packs.clear();
+            self.bytes.store(0, Ordering::Relaxed);
+        }
+        if packs.insert(id, pack).is_none() {
+            self.bytes.fetch_add(size, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 离开作用域就关窗并释放内存：目录遍历一结束，这些包就没有再用的机会了。
+struct PackCacheGuard<'a>(&'a PackCache);
+
+impl Drop for PackCacheGuard<'_> {
+    fn drop(&mut self) {
+        self.0.armed.store(false, Ordering::Release);
+        self.0.clear();
+    }
+}
+
+/// 从整包里切出请求的那一段。
+///
+/// `read_partial` 的契约是「offset + length 落在文件内」，越界说明索引和仓库对不上。
+/// 这时候报错比返回一段短字节安全：短字节会让上层解出一个长度不对的树，最后变成
+/// 一堆莫名其妙的「解密失败」。
+fn slice_pack(pack: &Bytes, offset: u32, length: u32) -> rustic_core::RusticResult<Bytes> {
+    let start = offset as usize;
+    let end = start
+        .checked_add(length as usize)
+        .filter(|end| *end <= pack.len());
+    match end {
+        Some(end) => Ok(pack.slice(start..end)),
+        None => Err(rustic_core::RusticError::new(
+            ErrorKind::Internal,
+            "整包读缓存越界：索引里的位置超出了包长。",
+        )
+        .attach_context("offset", offset.to_string())
+        .attach_context("length", length.to_string())
+        .attach_context("pack_size", pack.len().to_string())),
+    }
+}
+
+/// 窗口大小。**这个数是实测出来的，不是拍的。**
+///
+/// 同一条云盘路径（手机 → rclone → AList → 302 → CDN），只改请求长度：
+///
+/// | 请求 | 单流耗时 | 折合 |
+/// |---|---|---|
+/// | 4 MiB | ~470 ms | 8.5 MB/s |
+/// | 16 MiB | ~700 ms | 24 MB/s |
+///
+/// 四次 4 MiB 要 1880 ms，一次 16 MiB 只要 700 ms —— 每次请求有 200~300 ms 的固定
+/// 开销（rclone 转发 + AList 302 + CDN 首字节），请求越大摊得越薄。所以决定快慢的不是
+/// 带宽，是**请求数 × 固定开销**：144 个 4 MiB 请求光固定开销就是 36 秒请求时间，
+/// 除以 8 并发 ≈ 4.5 秒墙钟，占了 9.0 秒数据段的一半。
+///
+/// 加并发救不了这个：实测并发 8 → 20，聚合吞吐反而 62 → 58 MB/s（单次请求从 477 ms
+/// 涨到 556 ms）。这条链路的聚合吞吐就钉在 58~65 MB/s，唯一能降的是请求数。
+///
+/// 8 MiB 试过，**更慢**，别再往上调：请求数确实减半（144 → 81 个窗口），聚合吞吐也从
+/// 62 涨到 71 MB/s，但窗口越大把不需要的字节也搬下来 —— 下载量从 561 MiB 涨到 643 MiB
+/// （1.05 倍 → 1.21 倍），两头正好抵消，数据段 9.0 s → 9.1 s。
+///
+/// 这是个**平坦的最优点**：4 MiB 和 8 MiB 都落在 9 秒，中间（6 MiB）也一样。真正的墙是
+/// 这条链路 60~70 MB/s 的聚合吞吐，不是窗口大小。
+const DATA_WINDOW: u32 = 4 * 1024 * 1024;
+
+/// 窗口缓存上限：256 MiB = 64 个 4 MiB 窗口。
+///
+/// 这个数不是「够 24 路在飞」就完了，它还得装下**散窗口**：Termux 里大量重复文件被
+/// dedup 到远处，一个文件的第二块可能落在整笔扫描的任意位置。实测 145 个不同窗口里
+/// 有 46 个不是任何文件的**第一块**所在的窗口，它们会在扫描过程中被反复回头找。
+///
+/// 在用的窗口 = 消费前沿（[RESTORE_CHUNK] × 24 文件 ≈ 11 个）+ 预取实际领先
+/// （[RESTORE_PREFETCH] + [PREFETCH_LEAD] = 8 个）≈ 19 个，留 45 个窗口的余量。
+///
+/// 160 MiB 时只剩 40 个，扣掉在用的 19 个只有 21 个余量 —— 实测下成 789 MiB 才够
+/// 536 MiB 的数据（1.47 倍），淘汰 171 次。提到 256 MiB 之后淘汰正好等于理论最小值
+/// （145 个窗口塞 64 个槽位 = 81 次），下载 561 MiB（1.05 倍），一次多余的重读都没有。
+const DATA_WINDOW_BUDGET: u64 = 256 * 1024 * 1024;
+
+/// 窗口读里**真正发出去的那次请求**的次数与累计耗时。
+///
+/// 和 `hits` 分开记：命中是白拿的，只有这一次数才是成本。平均 = 单次往返（含 rclone
+/// 跳 AList 302 那一段）；合计 / 墙钟 = 有效并发，一眼看出并发有没有排满。
+static WINDOW_NET_NANOS: AtomicU64 = AtomicU64::new(0);
+static WINDOW_NET_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// 这一笔下载的窗口字节总数 / 淘汰次数。
+///
+/// 判据：`字节总数 / 实际要读的字节` 就是浪费倍数。整笔的耗时只由「下了多少字节」决定
+/// （实测云盘链路稳定在 70 MB/s，并发高低不影响聚合吞吐，只影响单次延迟），所以这个
+/// 倍数直接就是时间倍数。淘汰次数则说明浪费是不是缓存抖动刷出来的。
+static WINDOW_BYTES: AtomicU64 = AtomicU64::new(0);
+static WINDOW_EVICTS: AtomicU64 = AtomicU64::new(0);
+
+/// 每次窗口请求的（起点毫秒, 耗时毫秒），排查用，正常是空的。
+///
+/// 「合计 74.8 s / 墙钟 10.5 s = 有效并发 7.1」只给出一个平均数，看不出这个 7.1 是
+/// 全程排不满，还是前段排满、后段单飞。183 条区间足够画出并发随时间的曲线，
+/// 而这两种情况的改法完全相反：前者要拆「同一窗口只许一个线程读」的单飞，
+/// 后者要加预取，把尾巴上的窗口提前发出去。
+static WINDOW_TRACE: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+struct WindowCache {
+    armed: AtomicBool,
+    state: Mutex<WindowState>,
+    /// 同一窗口只让一个线程去读，其余在这上面等它读完。否则多路并发会把同一个
+    /// 窗口重复下好几遍，放大的字节比省下的还多。
+    ready: Condvar,
+    /// 发出的窗口读次数 / 命中次数：一次快照打一行，看命中率就知道窗口对这个应用有没有用。
+    hits: AtomicU64,
+    reads: AtomicU64,
+    /// 底层后端。预取线程要自己发读请求，而 [PackCachingBackend] 是每个仓库一份、
+    /// [Self] 是全局静态 —— 只能在这里留一份引用（见 [Self::attach]）。
+    inner: Mutex<Option<Arc<dyn WriteBackend>>>,
+}
+
+/// 缓存里的一个窗口。
+struct CachedWindow {
+    data: Bytes,
+    /// 有没有被真正用上（有线程从它里面切出过块）。
+    ///
+    /// 预取插进来的窗口是 `false`，被消费线程命中之后才变 `true`。
+    /// [WindowState::unserved] 就靠它数「预取领先了多少」。
+    served: bool,
+    /// 插入序号。[WindowState::order] 里可能留着同一个窗口的旧条目（被淘汰后重读又会
+    /// push 一条），弹出时靠它认出「这条已经过期」—— 否则会拿旧条目删掉现在活着的那份。
+    stamp: u64,
+}
+
+struct WindowState {
+    windows: BTreeMap<(Id, u32), CachedWindow>,
+    /// 插入顺序，每条带插入序号：超预算时从最老的丢起。
+    ///
+    /// 不能整批清空（清空后所有在飞的文件都得把当前窗口重读一遍），也不能用「超了就丢到
+    /// 半预算」—— 那个策略是 1 MiB 窗口时代的，现在窗口 4 MiB、24 路消费前沿本身就有
+    /// 二十来个窗口宽，砍到半预算正好砍掉前沿正在用的，它们立刻被重读、又触发下一次
+    /// 超预算。实测这条正向反馈把 98 个窗口刷成 220 次请求。
+    order: VecDeque<((Id, u32), u64)>,
+    /// 下一个插入序号。
+    next_stamp: u64,
+    /// 正在被读的窗口。`BTreeSet` 是为了能放进 `const fn new`（`HashSet::new` 还不是 const）。
+    loading: BTreeSet<(Id, u32)>,
+    /// 包长。窗口必须收窄到包尾：底层 `read_partial` 是 `read_exact`（rustic_backend 的
+    /// local / rclone / reqwest 后端都一样），长度越过文件末尾**报错**而不是短读。
+    ///
+    /// 这张表**不问仓库**，由恢复入口按索引算（[WindowCache::seed_sizes]）。递归列
+    /// 254 个包目录要 3~8 s，还会把整笔操作挂在那一次请求的成败上 —— 而它只是优化。
+    /// 算出来的值是「这个包里要读的最后一个字节」，可能比真实包尾小（包里还有别的
+    /// 快照的块），小是安全的：窗口短一点，多一次请求而已。
+    pack_sizes: BTreeMap<Id, u32>,
+    bytes: u64,
+    /// 缓存里还没被用过的窗口数。预取的领先量就靠它卡：不卡的话预取会跑太远，
+    /// 把还没消费的窗口挤出去、又重下一遍 —— 实测 178 次请求涨到 263 次，
+    /// 多读了约 45% 的字节，整笔反而慢了 4 秒。
+    unserved: usize,
+    /// 这一笔里**曾经**读进来过的窗口（不管现在还在不在缓存里）。
+    ///
+    /// 预取必须看它，否则会把已经消费完、已经被淘汰的窗口再下一遍。清单按包轮转，
+    /// 而消费线程在包里是按目录顺序走的，两边对不上：等预取轮到某一轮，那个窗口
+    /// 早就读过并被淘汰了。不查这张表的话每个窗口都会被下两次 —— 实测 145 个窗口
+    /// 发出 291 次请求，多读的字节全白费。
+    loaded_once: BTreeSet<(Id, u32)>,
+}
+
+static DATA_WINDOWS: WindowCache = WindowCache::new();
+
+impl WindowCache {
+    const fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            state: Mutex::new(WindowState {
+                windows: BTreeMap::new(),
+                order: VecDeque::new(),
+                next_stamp: 0,
+                loading: BTreeSet::new(),
+                pack_sizes: BTreeMap::new(),
+                bytes: 0,
+                unserved: 0,
+                loaded_once: BTreeSet::new(),
+            }),
+            ready: Condvar::new(),
+            hits: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            inner: Mutex::new(None),
+        }
+    }
+
+    fn armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    fn hits(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    fn arm(&self) -> WindowCacheGuard<'_> {
+        self.clear();
+        self.armed.store(true, Ordering::Release);
+        WindowCacheGuard(self)
+    }
+
+    /// 装这一笔要用的包长表。调用方在 [Self::arm] 之后、开跑之前调一次。
+    ///
+    /// 表是整个恢复唯一的「先验知识」，所以它是**必到**的：不到就只能整笔直读
+    /// （每块一次往返，实测 3.75 MB/s）。
+    fn seed_sizes(&self, sizes: BTreeMap<Id, u32>) {
+        if sizes.is_empty() {
+            return;
+        }
+        let packs = sizes.len();
+        let covered: u64 = sizes.values().map(|size| u64::from(*size)).sum();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pack_sizes = sizes;
+        drop(state);
+        rust_log(
+            4,
+            &format!("恢复包长表：{packs} 个包 / {} MiB（按索引算，不发请求）", covered / (1024 * 1024)),
+        );
+    }
+
+    /// 仓库换了（路径 / 密码 / 后端）：表是按上一个仓库的索引算的，直接丢掉。
+    fn forget_sizes(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pack_sizes.clear();
+    }
+
+    /// 清这一笔的窗口。包长表不动：它由 [Self::seed_sizes] 整表替换，
+    /// 和窗口的生死周期无关（arm 之前就要装好）。
+    fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.windows.clear();
+        state.order.clear();
+        state.bytes = 0;
+        state.unserved = 0;
+        state.loaded_once.clear();
+    }
+
+    /// 装上底层后端，供 [Self::prefetch] 发请求用。建仓库时调一次。
+    fn attach(&self, inner: Arc<dyn WriteBackend>) {
+        if let Ok(mut slot) = self.inner.lock() {
+            *slot = Some(inner);
+        }
+    }
+
+    /// 主动把一个窗口读进来，不等别人来要。
+    ///
+    /// 恢复线程是「用到才读」，所以排在最后的窗口一定要等到有人要它才发出去 —— 而那时
+    /// 只剩一两个线程了。实测并发曲线前 5.5 s 稳定在 17~22 路，最后 4 s 掉到 1.2 路，
+    /// 整笔恢复的后半段就废在这上面。
+    ///
+    /// 走和 [ReadBackend::read_partial] 完全一样的单飞路径：已经读过、或正在被别人读的
+    /// 窗口直接跳过，不会多下一次。
+    ///
+    /// **必须卡领先量**（[PREFETCH_LEAD]）。不卡的话预取会一路跑到底，把还没消费的
+    /// 窗口挤出缓存、又重下一遍 —— 实测请求数 178 → 263，多读 45% 的字节，整笔反而
+    /// 慢了 4 秒。返回 `false` 表示领先量到顶，调用方应该等一下再来。
+    fn prefetch(&self, id: Id, start: u32) -> bool {
+        let Some(len) = self
+            .remaining(&id, start)
+            .map(|rest| rest.min(DATA_WINDOW))
+            .filter(|len| *len > 0)
+        else {
+            return true;
+        };
+        {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // 这个窗口这一笔里已经读过了（不管现在还在不在缓存里）：预取再下一遍
+            // 纯属白费 —— 消费线程要么还在缓存里命中，要么自己按需读一次。
+            if state.loaded_once.contains(&(id, start)) {
+                return true;
+            }
+            if state.unserved >= PREFETCH_LEAD {
+                return false;
+            }
+        }
+        if !matches!(self.begin(id, start, start, len), WindowTicket::Load) {
+            return true;
+        }
+        let read = self.inner.lock().ok().and_then(|slot| slot.clone()).and_then(|inner| {
+            let sent = Instant::now();
+            let read = inner.read_partial(FileType::Pack, &id, true, start, len);
+            let spent = sent.elapsed();
+            WINDOW_NET_NANOS.fetch_add(spent.as_nanos() as u64, Ordering::Relaxed);
+            WINDOW_NET_CALLS.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut trace) = WINDOW_TRACE.lock() {
+                trace.push((elapsed_ms(), spent.as_millis() as u32));
+            }
+            if read.is_ok() {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+            }
+            read.ok()
+        });
+        // 成败都要交还资格，否则等在这个窗口上的线程会一直等
+        let _ = self.finish(id, start, read, start, len, false);
+        true
+    }
+
+    /// 缓存里还没被用过的窗口数（排查用）。
+    fn unserved(&self) -> usize {
+        self.state.lock().map(|state| state.unserved).unwrap_or(0)
+    }
+
+    /// 这一笔真正读进来过的**不同**窗口数（排查用）。
+    ///
+    /// 和「发出 N 次请求」一比就是浪费倍数；和「M 个窗口要预取」一比就知道清单漏没漏
+    /// （清单只记每个文件的**第一块**，跨窗口的大文件会让清单偏少）。
+    fn distinct_loaded(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.loaded_once.len())
+            .unwrap_or(0)
+    }
+
+    /// 这个包从 `start` 起还剩多少字节；`None` 表示不知道（不做窗口读，直读）。
+    ///
+    /// 只查表，绝不发请求：表由 [Self::seed_sizes] 在开跑前就从索引算好。
+    /// 表里没有这个包（索引缺这一条）就退回直读 —— 优化不许让一条本来能成功的读失败。
+    fn remaining(&self, id: &Id, start: u32) -> Option<u32> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pack_sizes.get(id).map(|size| size.saturating_sub(start))
+    }
+
+    /// 排队拿「这个窗口由我来读」的资格。
+    ///
+    /// 拿到 [WindowTicket::Load] 后**必须**调 [Self::finish] 交还，否则同窗口的其它线程会一直等。
+    fn begin(&self, id: Id, start: u32, offset: u32, length: u32) -> WindowTicket {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(window) = state.windows.get_mut(&(id, start)) {
+                if let Some(slice) = slice_window(&window.data, start, offset, length) {
+                    // 预取插进来的窗口，第一次被切走才算「真的用上了」——
+                    // 预取的领先量按这个数卡（见 [WindowCache::prefetch]）
+                    if !window.served {
+                        window.served = true;
+                        state.unserved = state.unserved.saturating_sub(1);
+                    }
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return WindowTicket::Hit(slice);
+                }
+                // 窗口已经在缓存里却盖不住这一段（跨窗口边界的块）：再读一遍这个窗口
+                // 也没用，它不会变长。直接交给直读。
+                return WindowTicket::Miss;
+            }
+            if state.loading.insert((id, start)) {
+                return WindowTicket::Load;
+            }
+            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// 交还资格：`window` 读成功了就入缓存，失败（或没覆盖到）就不入，等下一个线程重试。
+    ///
+    /// `mine` 表示这次读是**调用方自己要用的**（会立刻切走），还是 [Self::prefetch]
+    /// 替别人提前拉的。前者入缓存时就算已用，后者要等真的被命中才转为已用。
+    fn finish(
+        &self,
+        id: Id,
+        start: u32,
+        window: Option<Bytes>,
+        offset: u32,
+        length: u32,
+        mine: bool,
+    ) -> Option<Bytes> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.loading.remove(&(id, start));
+        let slice = window.map(|window| {
+            let slice = slice_window(&window, start, offset, length);
+            let size = window.len() as u64;
+            let served = mine && slice.is_some();
+            state.loaded_once.insert((id, start));
+            let stamp = state.next_stamp;
+            state.next_stamp = state.next_stamp.wrapping_add(1);
+            WINDOW_BYTES.fetch_add(size, Ordering::Relaxed);
+            let replaced = state.windows.insert(
+                (id, start),
+                CachedWindow {
+                    data: window,
+                    served,
+                    stamp,
+                },
+            );
+            if let Some(old) = replaced {
+                // 同一窗口重读（旧的那个盖不住请求段，见 begin 的 Miss 分支）：
+                // 按新的记，旧的从账上扣掉
+                if !old.served {
+                    state.unserved = state.unserved.saturating_sub(1);
+                }
+                state.bytes = state.bytes.saturating_sub(old.data.len() as u64);
+            }
+            state.bytes += size;
+            if !served {
+                state.unserved += 1;
+            }
+            state.order.push_back(((id, start), stamp));
+            // 超预算就丢最老的，**只丢到刚好进预算**。
+            //
+            // 以前是「丢到半预算」，那个策略属于 1 MiB 窗口 + 32 路的年代：那时前沿窄，
+            // 砍一半能换来一段不用淘汰的宽限期。现在窗口 4 MiB、[RESTORE_CHUNK] 128，
+            // 24 路消费前沿本身就有二十来个窗口宽，半预算只剩 20 个 —— 一刀下去砍掉的
+            // 正是前沿还在用的，它们立刻被重读，重读又触发下一次超预算。实测这条正向
+            // 反馈把 98 个窗口刷成 220 次请求（2.24 倍），单次请求从 562 ms 恶化到 805 ms。
+            while state.bytes > DATA_WINDOW_BUDGET {
+                let Some((key, popped)) = state.order.pop_front() else {
+                    break;
+                };
+                // 重读会让同一个窗口在 order 里留下两条：旧条目必须认出来扔掉，
+                // 否则会拿它把**现在活着的那份**删掉（刚读进来就被清，下一秒重读）。
+                if state.windows.get(&key).map(|old| old.stamp) != Some(popped) {
+                    continue;
+                }
+                if let Some(old) = state.windows.remove(&key) {
+                    state.bytes = state.bytes.saturating_sub(old.data.len() as u64);
+                    if !old.served {
+                        state.unserved = state.unserved.saturating_sub(1);
+                    }
+                    WINDOW_EVICTS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            slice
+        });
+        drop(state);
+        // 通知等在同一窗口上的线程：要么命中，要么接着抢着读
+        self.ready.notify_all();
+        slice.flatten()
+    }
+}
+
+/// [WindowCache::begin] 的结果。
+enum WindowTicket {
+    /// 别人已经读好，直接拿去用
+    Hit(Bytes),
+    /// 由当前线程去读，读完调 [WindowCache::finish]
+    Load,
+    /// 窗口在缓存里但盖不住请求段，直读
+    Miss,
+}
+
+struct WindowCacheGuard<'a>(&'a WindowCache);
+
+impl Drop for WindowCacheGuard<'_> {
+    fn drop(&mut self) {
+        self.0.armed.store(false, Ordering::Release);
+        self.0.clear();
+    }
+}
+
+/// 从窗口里切出请求段。窗口覆盖的是 `[start, start + 窗口实际长度)`，请求段必须整段
+/// 落在里面；落不进去（尾部窗口、包被截断）就返回 None，让调用方退回直读。
+fn slice_window(window: &Bytes, start: u32, offset: u32, length: u32) -> Option<Bytes> {
+    // 起点在窗口之前：说明算窗口起点的调用方和这里对不上，交给直读最安全
+    // （直接相减在 debug 下会下溢 panic，这条读路径不该有 panic）
+    let from = offset.checked_sub(start)? as usize;
+    let to = from.checked_add(length as usize)?;
+    if to <= window.len() {
+        Some(window.slice(from..to))
+    } else {
+        None
+    }
+}
+
+/// 把整包缓存插在真后端和 rustic 之间。
+///
+/// 只截 `read_partial(FileType::Pack, ..)`，其余（快照文件、索引、数据 blob）原样转发；
+/// 写路径完全不碰。放在 [ErrorReportingBackend] **外面**，整包那次 `read_full` 才能
+/// 照旧享受重试和断连上报。
+struct PackCachingBackend {
+    inner: Arc<dyn WriteBackend>,
+}
+
+impl PackCachingBackend {
+    fn new(inner: Arc<dyn WriteBackend>) -> Self {
+        Self { inner }
+    }
+}
+
+impl ReadBackend for PackCachingBackend {
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+
+    fn list_with_size(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<(Id, u32)>> {
+        self.inner.list_with_size(tpe)
+    }
+
+    fn read_full(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<Bytes> {
+        self.inner.read_full(tpe, id)
+    }
+
+    fn read_partial(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+    ) -> rustic_core::RusticResult<Bytes> {
+        // 只有 pack 才可能被这两层缓存接住；其余一律原样透传。
+        if tpe != FileType::Pack {
+            return self.inner.read_partial(tpe, id, cacheable, offset, length);
+        }
+
+        // ① 目录遍历窗口：整包拉下来（tree 包小、且每包被反复切）
+        if PACK_CACHE.armed() {
+            if let Some(pack) = PACK_CACHE.get(id) {
+                return slice_pack(&pack, offset, length);
+            }
+            // 第一次碰到这个包。拉失败就退回分片读：缓存是优化，不能让一条本来能成功的
+            // 读因为它而失败。
+            let Ok(pack) = self.inner.read_full(tpe, id) else {
+                return self.inner.read_partial(tpe, id, cacheable, offset, length);
+            };
+            let slice = slice_pack(&pack, offset, length)?;
+            PACK_CACHE.full_reads.fetch_add(1, Ordering::Relaxed);
+            PACK_CACHE.put(*id, pack);
+            return Ok(slice);
+        }
+
+        // ② 数据恢复窗口：一次读 1 MiB，同窗内的块从内存切（详见 [DATA_WINDOWS]）
+        if DATA_WINDOWS.armed() && length <= DATA_WINDOW {
+            let start = offset - offset % DATA_WINDOW;
+            match DATA_WINDOWS.begin(*id, start, offset, length) {
+                WindowTicket::Hit(slice) => return Ok(slice),
+                // 窗口在缓存里却盖不住这一段：再读一遍也没用，直读
+                WindowTicket::Miss => {}
+                WindowTicket::Load => {
+                    // 窗口要收窄到包尾（底层是 read_exact，越界即报错）；包长不知道就不读，
+                    // 别为了一次优化多付一次失败
+                    let window_len = DATA_WINDOWS
+                        .remaining(id, start)
+                        .map_or(0, |rest| rest.min(DATA_WINDOW));
+                    let read = if window_len >= length {
+                        let sent = Instant::now();
+                        let read = self.inner.read_partial(tpe, id, cacheable, start, window_len);
+                        let spent = sent.elapsed();
+                        WINDOW_NET_NANOS.fetch_add(spent.as_nanos() as u64, Ordering::Relaxed);
+                        WINDOW_NET_CALLS.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut trace) = WINDOW_TRACE.lock() {
+                            trace.push((elapsed_ms(), spent.as_millis() as u32));
+                        }
+                        if read.is_ok() {
+                            DATA_WINDOWS.reads.fetch_add(1, Ordering::Relaxed);
+                        }
+                        read.ok()
+                    } else {
+                        None
+                    };
+                    // 成败都要交还资格，否则同窗口的其它线程会一直等
+                    if let Some(slice) =
+                        DATA_WINDOWS.finish(*id, start, read, offset, length, true)
+                    {
+                        return Ok(slice);
+                    }
+                    // 窗口没盖住请求段：退回直读，让优化退回「没有它也一样能成功」
+                }
+            }
+        }
+
+        self.inner.read_partial(tpe, id, cacheable, offset, length)
+    }
+
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        self.inner.warmup_path(tpe, id)
+    }
+
+    fn list(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<Id>> {
+        self.inner.list(tpe)
+    }
+
+    fn needs_warm_up(&self) -> bool {
+        self.inner.needs_warm_up()
+    }
+
+    fn warm_up(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<()> {
+        self.inner.warm_up(tpe, id)
+    }
+}
+
+impl WriteBackend for PackCachingBackend {
+    fn create(&self) -> rustic_core::RusticResult<()> {
+        self.inner.create()
+    }
+
+    fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        content: BytesList,
+    ) -> rustic_core::RusticResult<()> {
+        self.inner.write_bytes(tpe, id, cacheable, content)
+    }
+
+    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> rustic_core::RusticResult<()> {
+        self.inner.remove(tpe, id, cacheable)
+    }
+}
+
 // ==================== pariter 在飞窗口 ====================
 //
 // 窗口按**元素个数**算，同一个默认值同时作用于块流（元素约 1MB）和包流（元素是一整个包，
@@ -1534,7 +2225,13 @@ fn repository_backends(
     // BackendOptions，不经过这一层。
     if let Some(path) = local_path(&effective) {
         let backend = LocalWriteBackend::new(path, backend_options)?;
-        return Ok(RepositoryBackends::new(Arc::new(backend), None));
+        let inner: Arc<dyn WriteBackend> = Arc::new(backend);
+        // 预取线程要自己发请求，把底层后端留一份给窗口缓存（见 WindowCache::prefetch）
+        DATA_WINDOWS.attach(inner.clone());
+        return Ok(RepositoryBackends::new(
+            Arc::new(PackCachingBackend::new(inner)),
+            None,
+        ));
     }
 
     let backends = BackendOptions::default()
@@ -1545,15 +2242,22 @@ fn repository_backends(
 
     // 只有远程仓库需要「错误一产生就送达」：本地仓库没有连接可断，
     // 包一层只是多一次间接调用。repo_hot 原样透传，不改写冷热分层语义。
-    if location.starts_with("remote:") {
-        let wrapped = Arc::new(ErrorReportingBackend::new(
+    let inner: Arc<dyn WriteBackend> = if location.starts_with("remote:") {
+        Arc::new(ErrorReportingBackend::new(
             backends.repository(),
             RetryPolicy::of(budget),
-        ));
-        Ok(RepositoryBackends::new(wrapped, backends.repo_hot()))
+        ))
     } else {
-        Ok(backends)
-    }
+        backends.repository()
+    };
+
+    // 整包缓存永远在最外层：它自己不产生 IO，只是把目录遍历时的分片读换成一次整包读，
+    // 真正的读还是由下面这层发出去的（所以整包那次同样有超时、重试和断连上报）。
+    DATA_WINDOWS.attach(inner.clone());
+    Ok(RepositoryBackends::new(
+        Arc::new(PackCachingBackend::new(inner)),
+        backends.repo_hot(),
+    ))
 }
 
 /// 远程操作的超时档位，同时决定 [RetryPolicy]：快档不重试，重档只重试连接类瞬时错误。
@@ -1699,34 +2403,51 @@ fn open_indexed_repo_cached() -> Result<Arc<Repository<rustic_core::IndexedFullS
     let config = repo_config()?;
     let key = repo_key(&config);
 
-    if let Ok(mut guard) = OPEN_INDEXED.lock() {
-        let reusable = guard
-            .as_ref()
-            .is_some_and(|cached| cached.key == key && cached.last_used.elapsed() < REPO_CACHE_IDLE);
+    // 整段持锁：预热和恢复会同时进来（列表一加载完用户就点恢复），不互斥就两边各读
+    // 一遍索引，白付一倍带宽；后来者等的本来就是这一份，所以只有好处。
+    //
+    // 不能用 [open_repo_cached] 那份：它是 `Budget::Fast`，恢复必须 `Budget::Bulk`。
+    // 预算跟着仓库走，混用等于把恢复的超时降级。
+    let mut guard = OPEN_INDEXED.lock().unwrap_or_else(|e| e.into_inner());
 
-        if reusable {
-            let cached = guard.as_mut().expect("checked above");
+    if let Some(cached) = guard.as_mut() {
+        if cached.key == key && cached.last_used.elapsed() < REPO_CACHE_IDLE {
             cached.last_used = Instant::now();
             return Ok(cached.repo.clone());
         }
-
-        *guard = None;
     }
+    // 换了仓库 / 密码，或者空闲太久
+    *guard = None;
 
     let repo = Arc::new(
         open_repo(&config, Budget::Bulk)?
             .to_indexed()
             .map_err(|e| describe_error(&e))?,
     );
-
-    if let Ok(mut guard) = OPEN_INDEXED.lock() {
-        *guard = Some(CachedIndexedRepo {
-            key,
-            repo: repo.clone(),
-            last_used: Instant::now(),
-        });
-    }
+    *guard = Some(CachedIndexedRepo {
+        key,
+        repo: repo.clone(),
+        last_used: Instant::now(),
+    });
     Ok(repo)
+}
+
+/// 预热「已建索引」的仓库：把索引读进内存，恢复时就不用再等。
+///
+/// `to_indexed()` 要读完所有索引文件，实测远程仓库 **1612 ms**；这一笔落在恢复的计时
+/// 窗口**外面**，用户看到的是「点了恢复，进度条一秒多不动」。索引和恢复哪个应用无关，
+/// 趁用户还在挑应用先读进来 —— [OPEN_INDEXED] 缓存 600 秒，够走到确认框。
+///
+/// 注意它走 `open_repo(Budget::Bulk)` 而不是 `open_repo_cached`，scrypt 会重付一遍，
+/// 所以后台实测 3364 ms 而不是 1612 —— 但这笔本来也要在恢复里付，挪到后台是净赚。
+fn warm_indexed_repo() -> Result<(), Failure> {
+    let started = Instant::now();
+    open_indexed_repo_cached()?;
+    rust_log(
+        4,
+        &format!("预热索引：{}ms", started.elapsed().as_millis()),
+    );
+    Ok(())
 }
 
 /// 备份用的「已建索引」仓库缓存，只在同一个批次内有效。
@@ -2069,7 +2790,7 @@ fn write_overview_response(ptr: *mut u8, capacity: usize, response: OverviewResp
 /// 相比「拉全量快照列表」，响应大小只跟应用数量有关，跟备份次数无关。
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeOverview<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
@@ -2306,7 +3027,7 @@ fn run_simple<'local>(
 /// `RusticServer.nativeDeleteSnapshots(buffer: ByteBuffer): Int`
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeDeleteSnapshots<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
@@ -2457,7 +3178,7 @@ fn write_cleanup_response(ptr: *mut u8, capacity: usize, response: CleanupRespon
 /// `RusticServer.nativeCleanOrphanIcons(buffer: ByteBuffer): Int`
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeCleanOrphanIcons<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
@@ -2498,7 +3219,7 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
 /// 删除快照后回收空间：rustic 删快照只是删引用，数据要 prune 才真正释放。
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativePrune<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
@@ -2613,7 +3334,7 @@ fn write_estimate(ptr: *mut u8, capacity: usize, result: Result<u64, Failure>) {
 /// 只算不删，返回 `{"ok":true,"bytes":可回收字节数}`。
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativePruneEstimate<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
@@ -2631,10 +3352,40 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     })
 }
 
+/// `RusticServer.nativeWarmRepo(buffer: ByteBuffer): Int`
+///
+/// 请求体被忽略（复用同一套帧协议，省一个不传参的 JNI 分支）。只做一件事：把仓库的
+/// 索引读进内存，让后面那次恢复不用再付这 1.6 秒。
+#[no_mangle]
+pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeWarmRepo<'local>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    buffer: JByteBuffer<'local>,
+) -> jint {
+    run_simple(env, buffer, |ptr, capacity| {
+        match warm_indexed_repo() {
+            Ok(()) => {
+                write_bridge_response(ptr, capacity, BridgeResponse::ok());
+                0
+            }
+            Err(failure) => {
+                write_bridge_response(ptr, capacity, BridgeResponse::err(failure));
+                1
+            }
+        }
+    })
+}
+
+fn write_bridge_response(ptr: *mut u8, capacity: usize, response: BridgeResponse) {
+    if let Ok(json) = serde_json::to_vec(&response) {
+        write_frame_at(ptr, capacity, 0, &json);
+    }
+}
+
 /// `RusticServer.nativeRestore(buffer: ByteBuffer): Int`
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeRestore<'local>(
-    mut env: EnvUnowned<'local>,
+    env: EnvUnowned<'local>,
     _this: JObject<'local>,
     buffer: JByteBuffer<'local>,
 ) -> jint {
@@ -2667,53 +3418,236 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     })
 }
 
+/// 快照 id → 根 tree 的 blob id。
+///
+/// 快照文件是内容寻址的、写完不再变，所以按 id 缓存永不失效 —— 不需要过期，也不需要
+/// 按仓库分片（id 全局唯一）。
+///
+/// 取快照元数据是一次单文件网络读（实测 ~500 ms），而恢复一个应用按 kind 分好几次
+/// 进来，每次都重读就等于把同一个往返付五遍。第一笔把**全部** id 一起读进来（并行），
+/// 后面全命中。
+static SNAPSHOT_TREES: Mutex<BTreeMap<String, TreeId>> = Mutex::new(BTreeMap::new());
+
+/// 把 `ids` 里还没缓存的快照一次读完，写进 [SNAPSHOT_TREES]。
+///
+/// **纯优化，不许把恢复搞挂**：读不到（前缀写法 / 刚被删 / 一时连不上）只记日志就返回，
+/// 真失败留给 [snapshot_tree] 按 item 报 —— 报「恢复 xxx 失败」，而不是整笔死在预热上。
+fn resolve_trees<S: rustic_core::IndexedFull + Sync>(repository: &Repository<S>, ids: &[String]) {
+    let missing: Vec<&str> = {
+        let cache = SNAPSHOT_TREES.lock().unwrap_or_else(|e| e.into_inner());
+        ids.iter()
+            .filter(|id| !cache.contains_key(*id))
+            .map(|id| id.as_str())
+            .collect()
+    };
+    if missing.is_empty() {
+        return;
+    }
+
+    let started = Instant::now();
+    let snapshots = match repository.get_snapshots(&missing) {
+        Ok(snapshots) => snapshots,
+        Err(error) => {
+            rust_log(
+                3,
+                &format!(
+                    "批量取快照元数据失败（{} 个 id），退回逐个取：{}",
+                    missing.len(),
+                    describe_error(&error).message
+                ),
+            );
+            return;
+        }
+    };
+
+    let mut cache = SNAPSHOT_TREES.lock().unwrap_or_else(|e| e.into_inner());
+    for snapshot in snapshots {
+        // 键用 `to_string()`，和 SnapshotInfo.id 的写法保持一致 —— 请求里的 id 就是它
+        cache.insert(snapshot.id.to_string(), snapshot.tree);
+    }
+    rust_log(
+        4,
+        &format!(
+            "批量取快照：{} 个 id / {}ms",
+            missing.len(),
+            started.elapsed().as_millis()
+        ),
+    );
+}
+
+/// 取一个快照的根 tree：先查缓存，查不到才走网络。
+fn snapshot_tree<S: rustic_core::IndexedFull + Sync>(
+    repository: &Repository<S>,
+    id: &str,
+) -> Result<TreeId, Failure> {
+    if let Some(tree) = SNAPSHOT_TREES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+    {
+        return Ok(*tree);
+    }
+
+    let snapshot = repository
+        .get_snapshots(&[id])
+        .map_err(|e| describe_error(&e))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Failure::app(format!("备份里没有这个快照：{id}")))?;
+
+    SNAPSHOT_TREES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(snapshot.id.to_string(), snapshot.tree);
+    Ok(snapshot.tree)
+}
+
 fn restore_snapshots(request: &RestoreRequest) -> Result<(), Failure> {
+    let started = std::time::Instant::now();
     // 恢复只读仓库，但它要读的包可能正被整理仓库删掉，所以和写操作互斥
     let _gate = enter_write_gate();
+    let gate_ms = started.elapsed().as_millis();
 
     if request.items.is_empty() {
         return Ok(());
     }
 
     // 恢复一个应用会分 5 次进来（apk / user / user_de / data / permissions），
-    // 每次都重开仓库 + 读索引的话，固定开销就有 3~4 秒，所以走缓存。
+    // 走缓存，免得每次都重开仓库 + 读索引。
     let repository = open_indexed_repo_cached()?;
+    let open_ms = started.elapsed().as_millis();
+
+    // 前置开销落在 [restore_snapshot] 的计时窗口**外面**，混进总耗时就是个黑洞
+    rust_log(
+        4,
+        &format!(
+            "恢复前置：等闸门 {gate_ms}ms / 开仓库（含读索引）{}ms",
+            open_ms - gate_ms
+        ),
+    );
+
+    if !request.siblings.is_empty() {
+        resolve_trees(repository.as_ref(), &request.siblings);
+    }
 
     for item in &request.items {
-        let snapshot = repository
-            .get_snapshots(&[item.id.as_str()])
-            .map_err(|e| describe_error(&e))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Failure::app(format!("备份里没有这个快照：{}", item.id)))?;
+        let item_at = std::time::Instant::now();
+        let tree = snapshot_tree(repository.as_ref(), &item.id)?;
+        // 只有批量预热没覆盖到（没传 siblings，或那个 id 读失败）才真的走网络
+        let snap_ms = item_at.elapsed().as_millis();
 
         // 字节进度的 stage 由调用方指定：恢复是逐个快照调进来的，
         // Rust 侧只认 id，不知道这是 apk 还是 data
         set_current_stage(&item.stage);
         let bytes = BytesProgress::default();
 
-        restore_snapshot(
+        let outcome = restore_snapshot(
             repository.as_ref(),
-            &snapshot,
+            tree,
             std::path::Path::new(&item.dest),
             item.delete,
             &bytes,
-        )
-        .map_err(|e| e.context(format!("恢复 {} 失败：", item.id)))?;
+        );
+        let all_ms = item_at.elapsed().as_millis();
+        rust_log(
+            4,
+            &format!(
+                "恢复 item {}：取快照 {snap_ms}ms / 解包 {}ms",
+                item.stage,
+                all_ms - snap_ms
+            ),
+        );
+        outcome.map_err(|e| e.context(format!("恢复 {} 失败：", item.id)))?;
     }
 
     Ok(())
 }
 
-/// 恢复时同时写文件的线程数：小文件只有一块，并发数就是吞吐上限（4→16 实测 3 倍）。
-const RESTORE_THREADS: usize = 16;
-
-/// 恢复时同时在飞的 blob 请求数。
+/// 恢复时同时写文件的线程数。
 ///
-/// 文件内部再开一层：APK 这种单文件只占一个 [RESTORE_THREADS] 线程，多要几个 blob 才跑得满。
+/// 小文件只有一块，所以这个数**就是网络并发**：每路同时只发一个窗口请求（同窗口的
+/// 其它线程在条件变量上等）。1 MiB 窗口时代实测 32 路 → 22.7 MB/s、64 路 → 19.2 MB/s，
+/// 加并发只会互相挤；4 MiB 窗口下 16 路就够吃满链路，24 路实测有效并发只有 8.6~9.8，
+/// 取 12 仍有富余。
+const RESTORE_THREADS: usize = 12;
+
+/// 预取线程数。
+///
+/// **注意这个数不是「并发」，是「领先量的一部分」**：每个预取线程手里握着一个正在飞的
+/// 窗口，所以预取实际领先 = [RESTORE_PREFETCH] + [PREFETCH_LEAD]。之前按 `PREFETCH_LEAD`
+/// 当领先量算，12 + 8 实际是 20，加上消费前沿 21 个共 41 个窗口，超出 40 个的预算 ——
+/// 缓存一超就丢最老的，而最老的正是预取刚拉进来还没人用的，消费线程走到那里只能再下一次。
+/// 所以这个数必须小：4 + 4 = 8，和前沿 11 个加起来 19，对 64 个的预算绰绰有余。
+const RESTORE_PREFETCH: usize = 4;
+
+/// 预取在「已拉进来但还没被用」之上最多再领先多少个窗口。
+///
+/// 见 [RESTORE_PREFETCH]：实际领先 = 线程数 + 这个数。别单独拿它当领先量。
+const PREFETCH_LEAD: usize = 4;
+
+/// 单个文件内部最多同时要几个块。
+///
+/// 这是**上限**，不是预算 —— 真正的预算见 [RESTORE_BLOBS_GLOBAL]。
 /// 同一个 QQ apk（368.6 MB）实测在飞 4 / 8 / 16 个约 10 / 20 / 25～40 MB/s；
-/// 再加会被云盘限速、内存也按「在飞数 × blob」涨，所以停在 16。
-const RESTORE_BLOBS_INFLIGHT: usize = 16;
+/// 再加会被云盘限速、内存也按「在飞数 × blob」涨，所以单文件停在 16。
+const RESTORE_BLOBS_PER_FILE: usize = 16;
+
+/// 全局同时在飞的 blob 请求数 —— 恢复唯一的并发预算。
+///
+/// 两层并发会**相乘**：16 个文件 × 每文件 16 块 = 256 个在飞。微信 user
+/// （24212 文件 / 25775 块）实测在这个量级掉到几十 KB/s～1 MB/s，收到 64 之后回到 20 MB/s。
+/// 所以真正要管的是这个总数：文件多时每个文件少要几个（见 [blob_batch_size]），
+/// 文件少时（APK 这种单文件快照）一个文件就能用满 16 个。
+const RESTORE_BLOBS_GLOBAL: usize = 64;
+
+/// 全局在飞 blob 的闸门。
+///
+/// 只管「同时在读几个块」，没有别的语义。放在 [read_blob] 里而不是调用方，
+/// 是因为它是唯一一处真正发起读请求的地方 —— 以后再加新的读取路径也自动受约束。
+static RESTORE_BLOB_GATE: BlobGate = BlobGate::new(RESTORE_BLOBS_GLOBAL);
+
+/// 计数信号量。std 的 `Semaphore` 还没稳定，这里只要二十行。
+struct BlobGate {
+    free: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl BlobGate {
+    const fn new(permits: usize) -> Self {
+        Self {
+            free: Mutex::new(permits),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> BlobPermit<'_> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            free = self.ready.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+        BlobPermit(self)
+    }
+}
+
+struct BlobPermit<'a>(&'a BlobGate);
+
+impl Drop for BlobPermit<'_> {
+    fn drop(&mut self) {
+        let mut free = self.0.free.lock().unwrap_or_else(|e| e.into_inner());
+        *free += 1;
+        self.0.ready.notify_one();
+    }
+}
+
+/// 每个文件内部同时要几个块：把全局预算按「同时有几个文件在跑」摊下去。
+///
+/// 单文件快照（APK）摊到 16 个上限，能占满带宽；4 万个小文件的快照摊到 4 个，
+/// 16 个文件 × 4 = 64，正好顶到全局预算，不会再多起线程去抢闸门。
+fn blob_batch_size(file_count: usize) -> usize {
+    let active = file_count.min(restore_threads()).max(1);
+    (RESTORE_BLOBS_GLOBAL / active).clamp(1, RESTORE_BLOBS_PER_FILE)
+}
 
 /// 恢复线程降到的 nice 值：让前台（安装、滚动）优先拿到 CPU / IO。
 const RESTORE_NICE: i32 = 10;
@@ -2739,26 +3673,137 @@ fn lower_thread_priority_once() {
     });
 }
 
-/// 恢复线程数：8 核及以上跑满 16，小核机器按两倍核心数收，最少留 4。
+/// 恢复线程数：8 核跑满 24，小核机器按三倍核心数收，最少留 4。
+///
+/// 4 MiB 窗口下 16 路已经能把这时的链路吃满，24 是留一点余量（窗口未命中、写盘抖动）。
 fn restore_threads() -> usize {
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(2);
-    RESTORE_THREADS.min(cores * 2).max(4)
+    RESTORE_THREADS.min(cores * 3).max(4)
 }
 
 /// 把单个文件按块读出并写入目标路径。
 ///
 /// 刻意不用 `Repository::read_file_at`：读接口只能整块取，按固定长度切段会让跨段边界的块
 /// 被前后各下一次（1 MiB 段长实测多下 1.5 倍字节）。直接按 `node.content` 的块清单读，一块只读一次。
+/// 等数据块的累计耗时 / 落盘的累计耗时（各线程相加，不是墙钟）。
+///
+/// 两个数一比就知道这一段是被网络卡住还是被本地文件系统卡住 —— 光看总时长分不出来，
+/// 而这两种情况该动的地方完全不同。
+static RESTORE_BLOB_NANOS: AtomicU64 = AtomicU64::new(0);
+static RESTORE_FILE_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// 每一路恢复线程的账：处理了几个文件、第一个和最后一个各在第几毫秒。
+///
+/// 24 路相加看不出「有几个线程在空转」—— 一个线程从头到尾没分到活，和 24 个线程
+/// 一起等同一个窗口，加起来是同一个数。按 `rayon::current_thread_index()` 摊开才
+/// 能分清是分片不均（前几路几千、后几路几百）还是有长尾（大家都干到一半就没活了）。
+///
+/// 只在排查时看，正常不占什么：一次 fetch_add + 两次 store。
+struct RestoreSlot {
+    items: AtomicU64,
+    first_ms: AtomicU64,
+    last_ms: AtomicU64,
+}
+
+impl RestoreSlot {
+    const fn new() -> Self {
+        Self {
+            items: AtomicU64::new(0),
+            // 0 是合法时刻，用 MAX 当「还没干活」
+            first_ms: AtomicU64::new(u64::MAX),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+/// 上限按 [restore_threads] 的收口（`cores * 3`）给足，超出的线程折叠到前几格。
+static RESTORE_SLOTS: [RestoreSlot; 64] = [const { RestoreSlot::new() }; 64];
+
+fn reset_restore_slots() {
+    for slot in &RESTORE_SLOTS {
+        slot.items.store(0, Ordering::Relaxed);
+        slot.first_ms.store(u64::MAX, Ordering::Relaxed);
+        slot.last_ms.store(0, Ordering::Relaxed);
+    }
+}
+
+/// 每路线程的处理数 / 首末时刻。`wall_ms` 是墙钟，用来换算成「第几秒」。
+fn log_restore_slots(wall_ms: u128) {    let mut items = Vec::new();
+    let mut tails = Vec::new();
+    for slot in &RESTORE_SLOTS {
+        let count = slot.items.load(Ordering::Relaxed);
+        if count == 0 {
+            continue;
+        }
+        items.push(count.to_string());
+        tails.push(format!(
+            "{:.1}",
+            slot.last_ms.load(Ordering::Relaxed) as f64 / 1000.0
+        ));
+    }
+    let busy = items.len();
+    rust_log(
+        4,
+        &format!(
+            "恢复分片：{busy} 路真的分到活 / 墙钟 {:.1}s\n  各路线程处理数：{}\n  各路末件时刻：{}",
+            wall_ms as f64 / 1000.0,
+            items.join(" "),
+            tails.join(" ")
+        ),
+    );
+}
+
+/// 把 [WINDOW_TRACE] 画成一条并发曲线：每 500ms 一格，格内「在飞请求数 × 毫秒」
+/// 除以 500ms 就是这一格的平均并发。
+fn log_window_trace(origin_ms: u64, wall_ms: u128) {
+    let Ok(trace) = WINDOW_TRACE.lock().map(|trace| trace.clone()) else {
+        return;
+    };
+    if trace.is_empty() {
+        return;
+    }
+    const BUCKET: u64 = 500;
+    let buckets = (wall_ms as u64 / BUCKET).max(1);
+    let mut profile = Vec::with_capacity(buckets as usize);
+    for at in 0..buckets {
+        let (lo, hi) = (at * BUCKET, at * BUCKET + BUCKET);
+        let busy: u64 = trace
+            .iter()
+            .map(|(start, spent)| {
+                let begin = start.saturating_sub(origin_ms);
+                let end = begin + u64::from(*spent);
+                end.min(hi).saturating_sub(begin.max(lo))
+            })
+            .sum();
+        profile.push(format!("{:.1}", busy as f64 / BUCKET as f64));
+    }
+    let mut spent: Vec<u32> = trace.iter().map(|(_, ms)| *ms).collect();
+    spent.sort_unstable();
+    rust_log(
+        4,
+        &format!(
+            "恢复并发曲线（每 500ms 的在飞请求数）：{}\n  单次请求 p50 {}ms / p90 {}ms / max {}ms",
+            profile.join(" "),
+            spent[spent.len() / 2],
+            spent[spent.len() * 9 / 10],
+            spent[spent.len() - 1]
+        ),
+    );
+}
+
 fn restore_file<S: rustic_core::IndexedFull + Sync>(
     repository: &Repository<S>,
     node: &rustic_core::repofile::Node,
     target: &std::path::Path,
+    blobs_per_file: usize,
 ) -> Result<(), Failure> {
     use std::io::Write;
 
     lower_thread_priority_once();
+    let started = Instant::now();
+    let mut blob_nanos = 0u64;
 
     // 上一轮可能留下同名目录 / 软链：直接 File::create 会 EISDIR，或者写穿到链接指向的文件
     remove_existing(target);
@@ -2768,9 +3813,12 @@ fn restore_file<S: rustic_core::IndexedFull + Sync>(
 
     // content 是 None 的节点（空文件、目录、软链）没有内容可写，建出空文件就够了
     let content = node.content.as_deref().unwrap_or(&[]);
-    for batch in content.chunks(RESTORE_BLOBS_INFLIGHT) {
+    for batch in content.chunks(blobs_per_file) {
         // 批内并行取、批间按序写：写是顺序的，既不用 pwrite 也不用管落盘顺序
-        for blob in fetch_blobs(repository, batch)? {
+        let fetching = Instant::now();
+        let blobs = fetch_blobs(repository, batch)?;
+        blob_nanos += fetching.elapsed().as_nanos() as u64;
+        for blob in blobs {
             file.write_all(&blob)
                 .map_err(|e| format!("{}: {e}", target.display()))?;
         }
@@ -2790,20 +3838,47 @@ fn restore_file<S: rustic_core::IndexedFull + Sync>(
         )
         .into());
     }
+    // 权限和时间都在已打开的 fd 上设：路径版要重新走一遍路径解析，还得再 open 一次，
+    // 4.4 万文件时全是白花的（实测这一笔里小文件开销是唯一大头）。
+    finish_file_meta(&file, node);
     drop(file);
 
-    // 还原文件权限，有些应用数据必须是 0600
-    if let Some(mode) = node.meta.mode {
-        set_mode(target, mode);
-    }
-
-    // 还原修改时间：不写回去的话恢复出来的文件全是「刚刚」
-    if let Some(mtime) = node.meta.mtime {
-        restore_mtime(target, mtime.as_second(), mtime.subsec_nanosecond().max(0) as u32);
-    }
+    // 账分两笔：`blob_nanos` 是这块数据等网络的时间，剩下全算落盘（建文件 / 写 / chmod /
+    // utimensat / close）。失败路径直接 `?` 出去，少记一笔 —— 这一行只看正常路径。
+    let wall = started.elapsed().as_nanos() as u64;
+    RESTORE_BLOB_NANOS.fetch_add(blob_nanos, Ordering::Relaxed);
+    RESTORE_FILE_NANOS.fetch_add(wall.saturating_sub(blob_nanos), Ordering::Relaxed);
 
     Ok(())
 }
+
+/// 在已打开的 fd 上还原权限和时间。
+///
+/// 顺序有讲究：必须在内容写完、长度校验通过之后再设，写盘会改动 mtime。
+#[cfg(unix)]
+fn finish_file_meta(file: &std::fs::File, node: &rustic_core::repofile::Node) {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 有些应用数据必须是 0600
+    if let Some(mode) = node.meta.mode {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777));
+    }
+
+    // 不写回去的话恢复出来的文件全是「刚刚」
+    if let Some(mtime) = node.meta.mtime {
+        if let Ok(secs) = u64::try_from(mtime.as_second()) {
+            let time = std::time::UNIX_EPOCH
+                + std::time::Duration::new(secs, mtime.subsec_nanosecond().max(0) as u32);
+            let times = std::fs::FileTimes::new()
+                .set_modified(time)
+                .set_accessed(time);
+            let _ = file.set_times(times);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn finish_file_meta(_file: &std::fs::File, _node: &rustic_core::repofile::Node) {}
 
 /// 取一批块，返回顺序与传入的块清单一致。
 ///
@@ -2850,6 +3925,9 @@ fn read_blob<S: rustic_core::IndexedFull + Sync>(
     repository: &Repository<S>,
     id: &rustic_core::DataId,
 ) -> Result<Bytes, Failure> {
+    // 闸门一直握到读完：解密和解压也算在飞里，它们同样吃 CPU 和内存。
+    // 整个恢复只有这一个地方真正发起读请求，所以这里是唯一需要卡的口子。
+    let _permit = RESTORE_BLOB_GATE.acquire();
     repository
         .get_blob_cached(
             &rustic_core::BlobId::from(*id),
@@ -2857,6 +3935,143 @@ fn read_blob<S: rustic_core::IndexedFull + Sync>(
         )
         .map_err(|e| describe_error(&e))
 }
+
+/// 一遍遍历索引得到的全部先验知识。
+struct PackLayout {
+    /// 每个包「这一笔最多读到哪」（窗口必须收窄到包尾）
+    ends: BTreeMap<Id, u32>,
+    /// 每个文件的第一个数据块落在哪个窗口（给 [window_order] 排序用）
+    windows_of: Vec<Option<(Id, u32)>>,
+    /// 每个文件的**全部**数据块所在的窗口（给 [window_plan] 排清单用）。
+    ///
+    /// 不能只记第一块：Termux 这类应用里大量文件内容重复，dedup 会把第二块挪到包里
+    /// 任意远处。实测 145 个不同窗口里有 46 个不是任何文件第一块所在的窗口 ——
+    /// 清单漏了它们，预取就走不到，只能等消费线程按需去要，那 18 次请求串在最后
+    /// 3.5 秒里（主体 6.0 秒就干完了）。
+    windows_all: Vec<Vec<(Id, u32)>>,
+}
+
+/// 按索引算三件事：每个包「这一笔最多读到哪」、每个文件的数据落在哪个包、
+/// 这一笔一共要读哪些窗口。
+///
+/// 包尾：窗口读必须收窄到包尾，底层 `read_partial` 是 `read_exact`，长度越过文件末尾
+/// **报错**而不是短读。这个值以前靠 `list_with_size(FileType::Pack)` 问仓库
+/// （递归列 254 个包目录，实测顺序 8.1 s、冷的时候几十秒），而它只是优化 ——
+/// 那一次请求超时就会把整笔恢复判成断连。
+///
+/// 现在改从索引算：遍历时已经拿到每个文件的数据块清单，索引里每个块都记着
+/// 「在哪个包、包内偏移、长度」，同一个包里最大的「偏移 + 长度」就是能读到的末尾。
+/// 索引本来就在内存里（恢复靠它定位块），所以这一趟只花几毫秒，且一次请求都不发。
+///
+/// 算出来的值可能比真实包尾**小** —— 包里可能还有别的快照的块，那些不在这一批文件里。
+/// 小是安全的：窗口短一点，多付一次请求；大了才会把一条本来能成功的读变成越界错误。
+///
+/// 归包（第二项）是给 [pack_order] 用的，窗口清单（第三项）是给预取用的，
+/// 同一趟遍历顺手记下，不另扫一遍。
+fn pack_layout<S: rustic_core::IndexedFull>(
+    repository: &Repository<S>,
+    files: &[(std::path::PathBuf, rustic_core::repofile::Node)],
+) -> PackLayout {
+    let mut ends: BTreeMap<Id, u32> = BTreeMap::new();
+    let mut windows_of: Vec<Option<(Id, u32)>> = Vec::with_capacity(files.len());
+    let mut windows_all: Vec<Vec<(Id, u32)>> = Vec::with_capacity(files.len());
+    for (_, node) in files {
+        let mut window = None;
+        let mut every: Vec<(Id, u32)> = Vec::new();
+        if let Some(content) = node.content.as_deref() {
+            for blob in content {
+                // 索引里查不到就跳过：少一个包的贡献只是少一段窗口，不能让整笔恢复失败
+                let Ok(entry) = repository.get_index_entry(blob) else {
+                    continue;
+                };
+                let id = entry.pack.into_inner();
+                let offset = entry.location.offset;
+                let at = (id, offset - offset % DATA_WINDOW);
+                window.get_or_insert(at);
+                // 同一文件连续几块通常落在同一窗口，只留变化点
+                if every.last() != Some(&at) {
+                    every.push(at);
+                }
+                let end = offset.saturating_add(entry.location.length);
+                let slot = ends.entry(id).or_insert(0);
+                if end > *slot {
+                    *slot = end;
+                }
+            }
+        }
+        windows_of.push(window);
+        windows_all.push(every);
+    }
+    PackLayout {
+        ends,
+        windows_of,
+        windows_all,
+    }
+}
+
+/// 预取清单：按 [window_order] 给出的消费顺序走一遍，每个窗口只留第一次出现的位置。
+///
+/// 清单必须**覆盖每一个窗口**，而且排在「第一次需要它的那个文件」的位置上。
+///
+/// 以前按包轮转排（A1 B1 C1 … A2 B2 …），想当然地以为 24 路是同时在 19 个包上推进的；
+/// 实际是 rayon 从头到尾顺序发活，消费前沿是一条顺序扫过去的线。轮转清单于是永远落后于
+/// 前沿，读的全是消费线程早就读过、已经被淘汰的窗口 —— 实测 145 个窗口发出 291 次请求。
+///
+/// 也不能只记每个文件的**第一块**：dedup 会把重复内容的块挪到包里任意远处，实测 145 个
+/// 窗口里有 46 个不是任何文件第一块所在的窗口，清单漏了它们，预取就走不到，只能等消费
+/// 线程按需去要 —— 那 18 次请求串在最后 3.5 秒里，主体 6.0 秒就干完了。
+fn window_plan(seq: &[usize], windows_all: &[Vec<(Id, u32)>]) -> Vec<(Id, u32)> {
+    let mut seen: BTreeSet<(Id, u32)> = BTreeSet::new();
+    let mut plan: Vec<(Id, u32)> = Vec::new();
+    for index in seq {
+        for window in &windows_all[*index] {
+            // 一个 4 MiB 窗口里能装几百个块，连续几百个文件都要同一个窗口
+            if seen.insert(*window) {
+                plan.push(*window);
+            }
+        }
+    }
+    plan
+}
+
+/// 文件按「第一个数据块落在哪个窗口」排序，返回下标序列。
+///
+/// 排序键必须是**窗口**，不是包：包内是路径顺序，和包内偏移毫无关系，同一个 4 MiB
+/// 窗口会在序列里出现四五次，每次都隔着别的窗口。预算（[DATA_WINDOW_BUDGET] /
+/// [DATA_WINDOW] = 64 个）装不下整笔的 145 个，于是来回淘汰、回头重读 —— 重读全挤在
+/// 最后几秒，拖出一条长尾（1 MiB 时代实测：216 次请求里 71 次是重读）。
+///
+/// 按窗口排之后同一窗口的文件连成一段，整笔对窗口的访问是**单调扫描**：每个窗口只打开
+/// 一次、只发一次请求，缓存里永远不会出现「读过的又被淘汰」。
+///
+/// 顺序上唯一有语义的是硬链接（同一 inode 只写第一份）—— 那个主份在遍历时就定好了，
+/// 和这里的排序无关；目录的 mode/mtime 也是遍历结束后统一补的，不依赖文件顺序。
+fn window_order(windows_of: &[Option<(Id, u32)>]) -> Vec<usize> {
+    let mut seq: Vec<usize> = (0..windows_of.len()).collect();
+    // 稳定排序：同一个窗口内保持遍历顺序。
+    // 没有内容的文件（空文件 / 软链 / 目录）是 None，排在前面，它们不读数据，放哪都一样。
+    seq.sort_by_key(|index| windows_of[*index]);
+    seq
+}
+
+/// 一个 rayon 分片最多装多少个文件。
+///
+/// 分片太粗会拖出一条单线程长尾：rayon 默认按线程数（24）切，一片 1400 个文件，
+/// 谁拿到最后一片谁就独自跑到底。实测 24 路里 11 路在 7.6 s 就干完了，剩下一路
+/// 独自跑到 13.3 s —— 那 5.7 s 里只有一个请求在飞（187 次请求有 13 次落在这一段），
+/// 整笔恢复被它一个人拖住。前 7.6 s 的吞吐是 71 MB/s，已经贴着云盘上限了，
+/// 所以那 5.7 s 是纯浪费。
+///
+/// 也不能太大。消费顺序按窗口排（[window_order]）之后 24 路是挨着往前走的，同时能摊开
+/// 几个窗口由分片宽度决定，而摊开的窗口数就是并发上限，也直接决定占多少内存。
+///
+/// 128 个文件约 1.7 MiB，24 路摊开 11 个窗口 = 44 MiB，和「预取 8 个」凑成 19 个窗口，
+/// 对 64 个的预算留了 45 个余量 —— 实测淘汰正好等于理论最小值，一次多余重读都没有。
+///
+/// **别按「分片越大并发越高」去调**：实测把这里从 128 提到 256（前沿 11 → 21 个窗口），
+/// 并发峰值从 16.3 涨到 20.7，聚合吞吐反而从 62 掉到 58 MB/s（单次请求 477 → 556 ms），
+/// 数据段 9.0 → 10.1 s。这条链路的吞吐钉在 58~71，加并发只会拉长单次请求。
+const RESTORE_CHUNK: usize = 128;
 
 /// 把时间写回文件 / 目录。
 fn restore_mtime(path: &std::path::Path, secs: i64, nanos: u32) {
@@ -2903,22 +4118,17 @@ fn join_inside_dest(
 
 /// 把快照内容展开到 dest（快照里的路径都是相对路径）。
 ///
-/// 目录先建好，文件内容按文件并行写，单个文件内部再按块并发取，避免大文件整个读进内存。
+/// 只吃 `tree` 而不是整个 `SnapshotFile`：恢复真正用到的只有根 tree 的 blob id，
+/// 而元数据（label / time / tags）已经在调用方手里了。这样「取快照」这一步就能被
+/// [SNAPSHOT_TREES] 缓存掉，不必为了一个 id 去读一整个快照文件。
 fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
     repository: &Repository<S>,
-    snapshot: &SnapshotFile,
+    tree: TreeId,
     dest: &std::path::Path,
     delete: bool,
     bytes: &BytesProgress,
 ) -> Result<(), Failure> {
-    // 空路径就是快照根节点
-    let root = repository
-        .node_from_path(snapshot.tree, std::path::Path::new(""))
-        .map_err(|e| describe_error(&e))?;
-
-    let streamer = repository
-        .ls(&root, &LsOptions::default())
-        .map_err(|e| describe_error(&e))?;
+    let phase = std::time::Instant::now();
 
     let mut written: std::collections::HashSet<std::path::PathBuf> =
         std::collections::HashSet::new();
@@ -2935,87 +4145,233 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
         std::collections::HashMap::new();
     let mut hardlink_followers: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
 
-    for entry in streamer {
-        let (path, node) = entry.map_err(|e| describe_error(&e))?;
-        if path.as_os_str().is_empty() {
-            continue;
-        }
+    // 目录遍历整段开在整包缓存窗口里：tree blob 是单独打包的，第一次碰到某个包就
+    // 整包拉下来，之后同包的每一个目录都从内存取 —— 微信 47669 个目录因此从 47669
+    // 次往返压到 2 次。窗口一关缓存立刻释放，后面的数据 blob 一个字节都不会进去。
+    {
+        let _pack_cache = PACK_CACHE.arm();
 
-        // 路径先过闸。不合法就整次恢复失败，而不是跳过这一条：跳过等于告诉用户
-        // 「恢复成功」，实际少了一部分数据，比直接报错更糟。
-        let target = join_inside_dest(dest, &path)?;
+        // 空路径就是快照根节点
+        let root = repository
+            .node_from_path(tree, std::path::Path::new(""))
+            .map_err(|e| describe_error(&e))?;
 
-        // written 里存的是快照内的相对路径，[remove_extras] 会拿它的首段拼目标目录，
-        // 所以必须先过闸再记录
-        written.insert(path.clone());
+        let streamer = repository
+            .ls(&root, &LsOptions::default())
+            .map_err(|e| describe_error(&e))?;
 
-        // 有 subtree 的就是目录
-        if node.subtree.is_some() {
-            std::fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-            if let Some(mode) = node.meta.mode {
-                dir_modes.push((target.clone(), mode));
-            }
-            if let Some(mtime) = node.meta.mtime {
-                dir_times.push((
-                    target.clone(),
-                    mtime.as_second(),
-                    mtime.subsec_nanosecond().max(0) as u32,
-                ));
-            }
-            continue;
-        }
-
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-
-        // 符号链接：记下目标，等文件和目录都就位后统一创建
-        if matches!(&node.node_type, NodeType::Symlink { .. }) {
-            let link = node.node_type.to_link().to_path_buf();
-            symlinks.push((target, link));
-            continue;
-        }
-
-        // fifo / socket / 设备节点在应用数据目录里还原不了，跳过
-        if !matches!(&node.node_type, NodeType::File | NodeType::Dir) {
-            continue;
-        }
-
-        // 硬链接：同一 (device, inode) 只写第一份，后面的建成链接。
-        // 不依赖 meta.links —— 有些快照里它并不准，靠「inode 重复出现」判断更可靠。
-        if node.meta.inode != 0 {
-            let key = (node.meta.device_id, node.meta.inode);
-            if let Some(primary) = hardlink_primary.get(&key) {
-                hardlink_followers.push((target, primary.clone()));
+        for entry in streamer {
+            let (path, node) = entry.map_err(|e| describe_error(&e))?;
+            if path.as_os_str().is_empty() {
                 continue;
             }
-            hardlink_primary.insert(key, target.clone());
-        }
 
-        files.push((target, node));
+            // 路径先过闸。不合法就整次恢复失败，而不是跳过这一条：跳过等于告诉用户
+            // 「恢复成功」，实际少了一部分数据，比直接报错更糟。
+            let target = join_inside_dest(dest, &path)?;
+
+            // written 里存的是快照内的相对路径，[remove_extras] 会拿它的首段拼目标目录，
+            // 所以必须先过闸再记录
+            written.insert(path.clone());
+
+            // 有 subtree 的就是目录
+            if node.subtree.is_some() {
+                std::fs::create_dir_all(&target)
+                    .map_err(|e| format!("{}: {e}", target.display()))?;
+                if let Some(mode) = node.meta.mode {
+                    dir_modes.push((target.clone(), mode));
+                }
+                if let Some(mtime) = node.meta.mtime {
+                    dir_times.push((
+                        target.clone(),
+                        mtime.as_second(),
+                        mtime.subsec_nanosecond().max(0) as u32,
+                    ));
+                }
+                continue;
+            }
+
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+
+            // 符号链接：记下目标，等文件和目录都就位后统一创建
+            if matches!(&node.node_type, NodeType::Symlink { .. }) {
+                let link = node.node_type.to_link().to_path_buf();
+                symlinks.push((target, link));
+                continue;
+            }
+
+            // fifo / socket / 设备节点在应用数据目录里还原不了，跳过
+            if !matches!(&node.node_type, NodeType::File | NodeType::Dir) {
+                continue;
+            }
+
+            // 硬链接：同一 (device, inode) 只写第一份，后面的建成链接。
+            // 不依赖 meta.links —— 有些快照里它并不准，靠「inode 重复出现」判断更可靠。
+            if node.meta.inode != 0 {
+                let key = (node.meta.device_id, node.meta.inode);
+                if let Some(primary) = hardlink_primary.get(&key) {
+                    hardlink_followers.push((target, primary.clone()));
+                    continue;
+                }
+                hardlink_primary.insert(key, target.clone());
+            }
+
+            files.push((target, node));
+        }
     }
+    // 遍历结束：到现在为止一个数据字节都没读，进度条不动是正常的
+    let walk_ms = phase.elapsed().as_millis();
+
+    // （等块秒数, 落盘秒数）各线程相加；墙钟见最后那行「恢复分段」
+    let mut ops = (0.0f64, 0.0f64);
+    // 线程池实际起了几个：`restore_threads()` 只是期望值，rayon 才算数
+    let mut pool_threads = 0usize;
+    // 写盘段的墙钟。「恢复分段」和「恢复分片」都用这一个数，别各算一遍
+    let mut data_ms = 0u128;
 
     if !files.is_empty() {
         // 总量直接来自快照元数据：恢复不需要扫盘，也不需要走 rustic 的 ProgressBars
         bytes.set_length(files.iter().map(|(_, node)| node.meta.size).sum());
+
+        // 每个文件内部要几个块：按「同时有几个文件在跑」摊全局预算。
+        // 这一项只决定线程数（不摊的话会起 16×16=256 个线程去抢 64 个名额），
+        // 真正的上限由 [RESTORE_BLOB_GATE] 兜底。
+        let blobs_per_file = blob_batch_size(files.len());
 
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(restore_threads())
             .thread_name(|index| format!("restore-{index}"))
             .build()
             .map_err(|e| format!("无法创建恢复线程：{e}"))?;
+        pool_threads = pool.current_num_threads();
 
-        pool.install(|| {
-            use rayon::prelude::*;
-            files.par_iter().try_for_each(|(target, node)| {
-                let result = restore_file(repository, node, target);
-                // 失败的文件不计入进度：进度条走完了但少文件，比慢一点更糟
-                if result.is_ok() {
-                    bytes.inc(node.meta.size);
-                }
-                result
-            })
+        let windows_before = (DATA_WINDOWS.reads(), DATA_WINDOWS.hits());
+        let net_before = (
+            WINDOW_NET_NANOS.load(Ordering::Relaxed),
+            WINDOW_NET_CALLS.load(Ordering::Relaxed),
+        );
+        let waste_before = (
+            WINDOW_BYTES.load(Ordering::Relaxed),
+            WINDOW_EVICTS.load(Ordering::Relaxed),
+        );
+        let ops_before = (
+            RESTORE_BLOB_NANOS.load(Ordering::Relaxed),
+            RESTORE_FILE_NANOS.load(Ordering::Relaxed),
+        );
+        // 「这个包能被读到哪里」「每个文件落在哪个窗口」「要读哪些窗口」都不用问仓库：
+        // 遍历时已经拿到每个文件的数据块清单，索引里每个块都记着自己在哪个包、
+        // 包内偏移、长度。全在内存里算，不发一次请求。
+        let layout = pack_layout(repository, &files);
+        DATA_WINDOWS.seed_sizes(layout.ends);
+        let seq = window_order(&layout.windows_of);
+        // 块数：和「下载 MiB」一除就是平均 blob 大小（这一笔是 12.5 KiB）。
+        let blobs: usize = layout.windows_all.iter().map(Vec::len).sum();
+        let plan = window_plan(&seq, &layout.windows_all);
+        rust_log(
+            4,
+            &format!(
+                "恢复读序：{} 个文件 / {blobs} 个块按窗口重排 / {} 个窗口要预取",
+                seq.len(),
+                plan.len()
+            ),
+        );
+
+        reset_restore_slots();
+        if let Ok(mut trace) = WINDOW_TRACE.lock() {
+            trace.clear();
+        }
+        let trace_origin = elapsed_ms();
+        // 预取线程和恢复线程一起跑，scope 退出时一起收。
+        // 窗口只在这段里打开，写完立刻释放。
+        let cursor = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let _windows = DATA_WINDOWS.arm();
+        std::thread::scope(|scope| -> Result<(), Failure> {
+            for _ in 0..RESTORE_PREFETCH {
+                scope.spawn(|| {
+                    lower_thread_priority_once();
+                    while !stop.load(Ordering::Relaxed) {
+                        let at = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some((id, start)) = plan.get(at).copied() else {
+                            break;
+                        };
+                        // 领先量到顶就等一下：把位置退回去，等消费跟上再拉这一个
+                        while !DATA_WINDOWS.prefetch(id, start) {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }
+                });
+            }
+            let outcome = pool.install(|| {
+                use rayon::prelude::*;
+                // 数据块按 4 MiB 窗口读：小文件一个块一次往返的话，4.5 万次请求全耗在
+                // 延迟上（实测 3.75 MB/s）。
+                seq.par_iter().with_max_len(RESTORE_CHUNK).try_for_each(|index| {
+                    let (target, node) = &files[*index];
+                    // 按路记账，见 [RESTORE_SLOTS]
+                    let slot = rayon::current_thread_index()
+                        .map(|at| &RESTORE_SLOTS[at % RESTORE_SLOTS.len()]);
+                    if let Some(slot) = slot {
+                        if slot.items.fetch_add(1, Ordering::Relaxed) == 0 {
+                            slot.first_ms
+                                .store(phase.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    let result = restore_file(repository, node, target, blobs_per_file);
+                    if let Some(slot) = slot {
+                        slot.last_ms
+                            .store(phase.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
+                    // 失败的文件不计入进度：进度条走完了但少文件，比慢一点更糟
+                    if result.is_ok() {
+                        bytes.inc(node.meta.size);
+                    }
+                    result
+                })
+            });
+            // 失败就立刻停预取：否则报错要等整份清单跑完才返回
+            stop.store(true, Ordering::Relaxed);
+            outcome
         })?;
+        data_ms = phase.elapsed().as_millis() - walk_ms;
+        log_restore_slots(data_ms);
+        log_window_trace(trace_origin, data_ms);
+
+        // 一行收支。命中率低说明这个应用的数据块在包里不是顺序排布的，再调大窗口也没用。
+        let reads = DATA_WINDOWS.reads() - windows_before.0;
+        let hits = DATA_WINDOWS.hits() - windows_before.1;
+        let net_s =
+            (WINDOW_NET_NANOS.load(Ordering::Relaxed) - net_before.0) as f64 / 1e9;
+        let calls = WINDOW_NET_CALLS.load(Ordering::Relaxed) - net_before.1;
+        let wall_s = (phase.elapsed().as_millis() as f64 / 1000.0 - walk_ms as f64 / 1000.0)
+            .max(0.001);
+        rust_log(
+            4,
+            &format!(
+                "恢复窗口读：{reads} 次窗口 / {hits} 次命中 / 发出 {calls} 次请求，\
+                 合计 {net_s:.1}s 平均 {:.0}ms（墙钟 {wall_s:.1}s → 有效并发 {:.1}）\
+                 \n  下载 {waste_mib:.0} MiB / 不同窗口 {distinct} 个 / 淘汰 {evicts} 次\
+                 / 缓存里还没被用过的 {unserved} 个（预取领先上限 {PREFETCH_LEAD}）",
+                net_s * 1000.0 / calls.max(1) as f64,
+                net_s / wall_s,
+                waste_mib = (WINDOW_BYTES.load(Ordering::Relaxed) - waste_before.0) as f64
+                    / (1024.0 * 1024.0),
+                distinct = DATA_WINDOWS.distinct_loaded(),
+                evicts = WINDOW_EVICTS.load(Ordering::Relaxed) - waste_before.1,
+                unserved = DATA_WINDOWS.unserved(),
+            ),
+        );
+
+        ops = (
+            (RESTORE_BLOB_NANOS.load(Ordering::Relaxed) - ops_before.0) as f64 / 1e9,
+            (RESTORE_FILE_NANOS.load(Ordering::Relaxed) - ops_before.1) as f64 / 1e9,
+        );
 
         bytes.finish();
     }
@@ -3050,6 +4406,29 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
     if delete {
         remove_extras(dest, &written)?;
     }
+
+    // 一段三段。遍历那段不读数据字节（只读 tree 包），写盘那段才是真正在下载；
+    // 收尾是权限 / 时间 / 删多余，全在本地。分不清这三段就会以为「网络慢」。
+    let total_ms = phase.elapsed().as_millis();
+    rust_log(
+        4,
+        &format!(
+            "恢复分段：遍历 {walk_ms}ms / 写盘 {data_ms}ms / 收尾 {}ms",
+            total_ms - walk_ms - data_ms
+        ),
+    );
+    // 写盘那一段的收支：两个数都是各线程相加，除以线程数才是平均每路花了多少。
+    // 「等块」远大于「落盘」就是被网络卡住（加并发/放大窗口），反过来就是被本地
+    // 文件系统卡住（减每次文件的系统调用），两种改法完全不同。
+    rust_log(
+        4,
+        &format!(
+            "恢复开销：等块 {:.1}s / 落盘 {:.1}s（{pool_threads} 路相加，墙钟 {:.1}s）",
+            ops.0,
+            ops.1,
+            data_ms as f64 / 1000.0
+        ),
+    );
 
     Ok(())
 }
@@ -3444,7 +4823,9 @@ fn backup_items(
 /// 两种写入源（步骤状态、rustic 的字节进度）先合并到内存里的状态表，再整格覆盖。
 struct ProgressCtx {
     board: Option<progress_slots::SlotBoard>,
-    /// 只有自己 mmap 出来的实例才有；释放见 [`ProgressMapping`]。
+    /// 只有自己 mmap 出来的实例才有。**不要因为「never read」删掉它**：
+    /// 它唯一的用途是持有所有权，`Drop` 时 `munmap`。
+    #[allow(dead_code)]
     mapping: Option<ProgressMapping>,
 }
 
@@ -3781,13 +5162,6 @@ fn write_response(ptr: *mut u8, capacity: usize, response: &BridgeResponse) {
     }
 }
 
-fn escape_json(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', " ")
-}
-
 // ==================== 失败原因判定 ====================
 
 /// 失败原因的唯一判定点（只有这里能看 error_code / io 类型 / source 链）。
@@ -3964,6 +5338,39 @@ mod tests {
 
     /// 凭据现在是进程级静态状态，测试必须串行跑，否则会互相覆盖仓库路径。
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 整包切片的边界：范围内原样切出，越界必须报错而不是给一段短的。
+    ///
+    /// 给短字节是最坏的结果：上层拿到一段长度不对的密文，报出来的错会是「解密失败」，
+    /// 和真正的密钥问题混在一起，查起来毫无线索。
+    #[test]
+    fn slice_pack_rejects_out_of_range() {
+        let pack = bytes::Bytes::from_static(b"0123456789");
+        assert_eq!(&super::slice_pack(&pack, 2, 3).unwrap()[..], b"234");
+        assert_eq!(&super::slice_pack(&pack, 0, 10).unwrap()[..], b"0123456789");
+        // 刚好在末尾的零长度是合法的
+        assert!(super::slice_pack(&pack, 10, 0).unwrap().is_empty());
+        assert!(super::slice_pack(&pack, 8, 4).is_err(), "跨出末尾应该报错");
+        assert!(super::slice_pack(&pack, 11, 0).is_err(), "起点越界应该报错");
+    }
+
+    /// 窗口切片的边界：窗口内原样切出，覆盖不到就返回 None（让调用方退回直读）。
+    ///
+    /// 这里绝不能 panic 也不能给短字节：窗口是共享静态缓存，任一路读踩空都会影响
+    /// 别的线程；给短字节则会让上层解出长度不对的数据，错报成「解密失败」。
+    #[test]
+    fn slice_window_bounds() {
+        let window = bytes::Bytes::from_static(b"0123456789");
+        // 窗口起点 100，请求落在窗口内
+        assert_eq!(&super::slice_window(&window, 100, 102, 3).unwrap()[..], b"234");
+        assert_eq!(&super::slice_window(&window, 100, 100, 10).unwrap()[..], b"0123456789");
+        assert!(super::slice_window(&window, 100, 110, 0).unwrap().is_empty());
+        // 越过窗口末尾：说明窗口没盖住请求段（尾部窗口 / 包被截断）
+        assert!(super::slice_window(&window, 100, 108, 4).is_none(), "跨出窗口末尾应该返回 None");
+        assert!(super::slice_window(&window, 100, 110, 1).is_none());
+        // 起点在窗口之前：offset - start 会下溢，必须先判掉
+        assert!(super::slice_window(&window, 100, 99, 1).is_none(), "起点早于窗口应该返回 None");
+    }
 
     fn setup_repo(path: &str) -> std::sync::MutexGuard<'static, ()> {
         let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4512,6 +5919,110 @@ mod tests {
             !out.join("com.example").join("stale.txt").exists(),
             "delete 应该清掉快照里没有的文件"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 目录一多，恢复结果必须逐字节一致。
+    ///
+    /// 这条测试盯的是 [PACK_CACHE]：目录遍历现在把 tree 包整包拉下来，每个目录的树都
+    /// 从内存切。切错一个字节，解出来就是垃圾 —— 多数情况会直接报解密失败，但错位后
+    /// 长度刚好对得上时，解出来的树「看起来是合法的」，只有逐字节比对才抓得住。
+    #[test]
+    fn restore_many_directories_matches_bytes() {
+        let base =
+            std::env::temp_dir().join(format!("rustic-restore-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let repo_dir = base.join("repo");
+        let src = base.join("src");
+        let out = base.join("out");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+
+        // 40 个目录 × 50 个文件，每个内容都不一样：位置错一位就能看出来。
+        let mut expected: std::collections::BTreeMap<String, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        for d in 0..40u32 {
+            let dir = src.join(format!("d{d:02}"));
+            std::fs::create_dir_all(dir.join("nested")).unwrap();
+            for f in 0..25u32 {
+                let seed = d * 25 + f;
+                let top = vec![seed as u8; 700 + (seed % 97) as usize];
+                std::fs::write(dir.join(format!("f{f:02}.bin")), &top).unwrap();
+                expected.insert(format!("d{d:02}/f{f:02}.bin"), top);
+
+                let deep = vec![(seed + 1) as u8; 300 + (seed % 53) as usize];
+                std::fs::write(dir.join("nested").join(format!("f{f:02}.bin")), &deep).unwrap();
+                expected.insert(format!("d{d:02}/nested/f{f:02}.bin"), deep);
+            }
+        }
+
+        let repo = repo_dir.to_string_lossy().to_string();
+        let _guard = setup_repo(&repo);
+
+        let request = BackupRequest {
+            items: vec![BackupItem {
+                stage: "user".to_string(),
+                label: "com.example:user".to_string(),
+                tags: vec!["com.example".to_string()],
+                sources: vec![src.to_string_lossy().to_string()],
+                as_path: Some("com.example".to_string()),
+                skip_reason: None,
+                description: None,
+                parent: None,
+                excludes: Vec::new(),
+                ignore_inode: false,
+            }],
+            excludes: Vec::new(),
+            batch: None,
+        };
+
+        let progress = Arc::new(ProgressCtx::detached());
+        backup_repo(&request, progress).unwrap();
+
+        let snap = super::list_snapshots(&super::ListRequest {
+            package_name: "com.example".to_string(),
+        })
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+        let before = super::PACK_CACHE.full_reads();
+        let windows_before = (super::DATA_WINDOWS.reads(), super::DATA_WINDOWS.hits());
+        super::restore_snapshots(&super::RestoreRequest {
+            items: vec![super::RestoreItem {
+                id: snap.id,
+                dest: out.to_string_lossy().to_string(),
+                delete: false,
+                stage: "user".to_string(),
+            }],
+        })
+        .expect("恢复应该成功");
+
+        // 一条测试同时占着 TEST_LOCK，所以这个差值是干净的：只要有 1 次整包读，
+        // 就说明目录遍历真的走了新路径（改之前这条路一次都不会被走到）。
+        assert!(
+            super::PACK_CACHE.full_reads() > before,
+            "目录遍历应该走整包读，实际一次都没走"
+        );
+
+        // 数据块走的是窗口读：2000 个文件（约 2 MB）落在同一个包里，第一次读把窗口
+        // 拉下来，后面的块都该是命中 —— 命中数必须远多于真实读次数。
+        let reads = super::DATA_WINDOWS.reads() - windows_before.0;
+        let hits = super::DATA_WINDOWS.hits() - windows_before.1;
+        assert!(reads > 0, "数据块应该走窗口读，实际一次窗口读都没有");
+        assert!(
+            hits > reads,
+            "同窗口的块应该命中缓存（命中 {hits} 次 / 窗口读 {reads} 次）"
+        );
+
+        for (rel, body) in &expected {
+            let got = std::fs::read(out.join("com.example").join(rel))
+                .unwrap_or_else(|e| panic!("{rel} 没恢复出来：{e}"));
+            assert_eq!(&got, body, "{rel} 内容不一致");
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

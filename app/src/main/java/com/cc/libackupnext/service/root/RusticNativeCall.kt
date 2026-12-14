@@ -59,11 +59,13 @@ internal fun runSimpleNative(
             val response = raw?.let {
                 runCatching { it.parseJson<OkResponse>() }.getOrNull()
             }
-            AppLog.i(
-                TAG,
-                "$failText native 返回 code=$code 耗时=${System.currentTimeMillis() - startedAt}ms",
-                op = op
-            )
+            if (code != 0 || response?.ok == false) {
+                AppLog.w(
+                    TAG,
+                    "$failText code=$code 耗时=${System.currentTimeMillis() - startedAt}ms",
+                    op = op
+                )
+            }
 
             // 和原来的 optBoolean("ok", true) 一致：拿不到 / 解析不了响应当成功
             if (code == 0 && (response == null || response.ok)) {
@@ -108,11 +110,13 @@ internal fun runQueryNative(
 
             val code = native(buffer)
             val response = runCatching { readFrameAt(buffer, 0) }.getOrNull()
-            AppLog.i(
-                TAG,
-                "$failText native 返回 code=$code 耗时=${System.currentTimeMillis() - startedAt}ms",
-                op = op
-            )
+            if (code != 0 || response == null) {
+                AppLog.w(
+                    TAG,
+                    "$failText code=$code 耗时=${System.currentTimeMillis() - startedAt}ms",
+                    op = op
+                )
+            }
 
             response ?: OkResponse(ok = false, error = "$failText（code=$code）").toJsonText()
         } finally {

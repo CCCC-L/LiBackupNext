@@ -126,6 +126,17 @@ internal class RusticReaderGateway(
         }
     }
 
+    override suspend fun warmUp(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val reply = session.remote.call(retryOnDeath = false) {
+                session.service().warmUp(EMPTY_REQUEST)
+            }
+            // 简单请求成功返回空串，失败返回带 error / reason 的 JSON
+            parseRusticReply(reply)?.let { throw IllegalStateException(it.message) }
+            Unit
+        }
+    }
+
     override suspend fun loadEntries(
         packageName: String,
         appName: String

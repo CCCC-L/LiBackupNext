@@ -15,13 +15,6 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 
 /**
- * 把备份请求（options）翻译成 rustic 的请求结构。
- *
- * 顺便把要进快照的源文件写好：图标、权限 / appops / 白名单、apk 路径。
- * 真正序列化成 JSON 交给 Rust 的动作在 [com.cc.libackupnext.service.RusticServer]。
- */
-
-/**
  * 这批源要不要关掉 inode 比较。
  *
  * 例外是 FUSE 视图：SD 卡、非主用户这些路径的 inode 编号由用户态分配，重挂载后
