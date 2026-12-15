@@ -2478,15 +2478,24 @@ fn bump_snapshot_generation() {
     SNAPSHOT_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
-/// 命中且未过 TTL 就返回缓存的 Arc。
-fn cached_snapshots(key: &str) -> Option<Arc<Vec<CachedSnapshot>>> {
+/// 命中返回缓存的 Arc；`fresh` 为 true 时要求未过 TTL。
+///
+/// 短 id 解析不看 TTL：快照 id 是内容哈希，文件还在 id 就不会变，过期列表只会
+/// 缺外部设备新写的快照，不会把短 id 映射错。
+fn cached_snapshots(key: &str, fresh: bool) -> Option<Arc<Vec<CachedSnapshot>>> {
     let guard = SNAPSHOT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cached = guard.as_ref()?;
-    if cached.key == key && cached.fetched_at.elapsed() < SNAPSHOT_CACHE_TTL {
+    if cached.key == key && (!fresh || cached.fetched_at.elapsed() < SNAPSHOT_CACHE_TTL) {
         Some(cached.snapshots.clone())
     } else {
         None
     }
+}
+
+/// 当前仓库的快照缓存（不看 TTL），只给短 id 解析用。
+fn cached_snapshots_for_repo() -> Option<Arc<Vec<CachedSnapshot>>> {
+    let config = repo_config().ok()?;
+    cached_snapshots(&repo_key(&config), false)
 }
 
 /// 写快照文件时捕获新 id；只有 [capture_snapshot_writes] 包住的写才记录。
@@ -2549,27 +2558,52 @@ fn read_snapshots_for_cache(
     Ok(full.iter().map(CachedSnapshot::from_file).collect())
 }
 
+/// 按 8 位短 id 前缀在缓存里找唯一匹配。
+fn find_by_prefix<'a>(all: &'a [CachedSnapshot], short: &str) -> Option<&'a CachedSnapshot> {
+    let mut matches = all
+        .iter()
+        .filter(|snap| snap.id.to_hex().as_str().starts_with(short));
+    match (matches.next(), matches.next()) {
+        (Some(snap), None) => Some(snap),
+        _ => None,
+    }
+}
+
 /// 请求里的快照 id 是列表返回的 8 位短 id（`Id` 的 Display 只取前 8 位）。
 /// rustic 解析失败会当成前缀去 LIST 整个 snapshots/ 目录（实测 ~1.4s）；
-/// 缓存热时先用它换回完整 hex id，缓存冷或前缀不唯一时原样交给 rustic。
+/// 先用缓存换回完整 hex id，没有缓存或前缀不唯一时原样交给 rustic。
 fn resolve_snapshot_ids(ids: &[String]) -> Vec<String> {
-    let all = repo_config()
-        .ok()
-        .and_then(|config| cached_snapshots(&repo_key(&config)));
-    let Some(all) = all else {
+    let Some(all) = cached_snapshots_for_repo() else {
         return ids.to_vec();
     };
     ids.iter()
         .map(|short| {
-            let mut matches = all
-                .iter()
-                .filter(|snap| snap.id.to_hex().as_str().starts_with(short.as_str()));
-            match (matches.next(), matches.next()) {
-                (Some(snap), None) => full_hex_id(&snap.id),
-                _ => short.clone(),
-            }
+            find_by_prefix(&all, short)
+                .map(|snap| full_hex_id(&snap.id))
+                .unwrap_or_else(|| short.clone())
         })
         .collect()
+}
+
+/// 用缓存解析删除请求：`Ok(None)` 表示没有可用缓存（退回读仓库），
+/// `Err(short)` 表示缓存里没有这个 id（快照已不存在），直接报错不让 rustic 全量 LIST。
+///
+/// 缓存能唯一命中时顺带拿到 locked，省掉读快照文件那轮往返；id 是内容哈希，
+/// 内容没变 id 就不会变，缓存里的 locked 对该文件始终成立。
+fn resolve_cached_delete_ids(
+    ids: &[String],
+) -> Result<Option<Vec<(SnapshotId, bool)>>, String> {
+    let Some(all) = cached_snapshots_for_repo() else {
+        return Ok(None);
+    };
+    let mut resolved = Vec::with_capacity(ids.len());
+    for short in ids {
+        match find_by_prefix(&all, short) {
+            Some(snap) => resolved.push((snap.id, snap.locked)),
+            None => return Err(short.clone()),
+        }
+    }
+    Ok(Some(resolved))
 }
 
 /// 用刚写出的快照替换缓存里的旧条目；id 数对不上或读不回来就整批作废。
@@ -2589,15 +2623,15 @@ fn replace_cached_snapshots(
     }
 }
 
-/// 改备注 / 锁定共用：读回快照 → 改字段 → 存新快照（新 id）→ 删旧快照 → 更新缓存。
+/// 改备注 / 锁定共用：读旧快照 → 改字段 → 写新快照（新 id）→ 删旧快照 → 更新缓存。
+/// 单条编辑直接用内存里改好的快照回填缓存，省掉把新文件读回来。
 fn rewrite_snapshots(
     repository: &Repository<rustic_core::OpenStatus>,
     ids: &[String],
     mut edit: impl FnMut(&mut SnapshotFile),
 ) -> Result<(), Failure> {
     let resolved = resolve_snapshot_ids(ids);
-    let mut snapshots = repository
-        .get_snapshots(&resolved)?;
+    let mut snapshots = repository.get_snapshots(&resolved)?;
     if snapshots.is_empty() {
         return Err(Failure::app("snapshot not found"));
     }
@@ -2608,12 +2642,21 @@ fn rewrite_snapshots(
         edit(snapshot);
     }
 
+    // 单条时留一份改好的副本，新 id 捕获后直接拼缓存条目
+    let single = (snapshots.len() == 1).then(|| snapshots[0].clone());
+
     // save_snapshots 不返回新 id，在后端写文件时捕获
     let (saved, new_ids) = capture_snapshot_writes(|| repository.save_snapshots(snapshots));
     saved?;
-    repository
-        .delete_snapshots(&old_ids)?;
-    replace_cached_snapshots(repository, &old_ids, &new_ids);
+    repository.delete_snapshots(&old_ids)?;
+    match (single, new_ids.as_slice()) {
+        (Some(mut snapshot), [new_id]) => {
+            snapshot.id = *new_id;
+            patch_snapshot_cache(&old_ids, vec![CachedSnapshot::from_file(&snapshot)]);
+        }
+        // 多条时写出的顺序不确定，只能读回来对号
+        _ => replace_cached_snapshots(repository, &old_ids, &new_ids),
+    }
     Ok(())
 }
 
@@ -2639,13 +2682,13 @@ fn early_snapshot_ids(config: &RepoConfig) -> Result<Vec<SnapshotId>, Failure> {
 fn load_all_snapshots() -> Result<Arc<Vec<CachedSnapshot>>, Failure> {
     let config = repo_config()?;
     let key = repo_key(&config);
-    if let Some(hit) = cached_snapshots(&key) {
+    if let Some(hit) = cached_snapshots(&key, true) {
         return Ok(hit);
     }
 
     // 单飞：等锁期间前一笔可能已经读好并写进缓存了，拿到锁后再看一眼
     let _loading = SNAPSHOT_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(hit) = cached_snapshots(&key) {
+    if let Some(hit) = cached_snapshots(&key, true) {
         return Ok(hit);
     }
 
@@ -3075,11 +3118,8 @@ fn update_descriptions(request: &UpdateDescriptionRequest) -> Result<(), Failure
         })
     })();
 
-    // 备注改了就是新快照 id，索引缓存照旧作废
+    // 索引缓存照旧作废；快照缓存已就地更新，失败不清（清掉后下次会退回短 id 触发全量 LIST）
     invalidate_indexed_repo();
-    if outcome.is_err() {
-        invalidate_snapshot_cache();
-    }
     outcome
 }
 
@@ -3120,11 +3160,8 @@ fn set_snapshot_lock(request: &SetLockRequest) -> Result<(), Failure> {
         })
     })();
 
-    // 锁状态在快照文件里，索引缓存照旧作废
+    // 索引缓存照旧作废；快照缓存同改备注，失败不清
     invalidate_indexed_repo();
-    if outcome.is_err() {
-        invalidate_snapshot_cache();
-    }
     outcome
 }
 
@@ -3231,34 +3268,40 @@ fn delete_snapshots(request: &DeleteRequest) -> Result<u32, Failure> {
     let outcome = (|| -> Result<u32, Failure> {
         let repository = open_repo_cached()?;
 
+        // 快路径：缓存能唯一解析时直接用完整 id 和 locked，省掉读快照文件那轮往返
+        let resolved = match resolve_cached_delete_ids(&request.ids) {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => repository
+                .get_snapshots(&request.ids)?
+                .into_iter()
+                .map(|snap| (snap.id, is_locked(&snap)))
+                .collect(),
+            Err(short) => return Err(Failure::app(format!("No suitable id found for `{short}`"))),
+        };
+
         let mut skipped = 0u32;
-        let resolved = resolve_snapshot_ids(&request.ids);
-        let ids = repository
-            .get_snapshots(&resolved)?
+        let ids: Vec<SnapshotId> = resolved
             .into_iter()
-            .filter_map(|snap| {
-                if is_locked(&snap) {
+            .filter_map(|(id, locked)| {
+                if locked {
                     skipped += 1;
                     None
                 } else {
-                    Some(snap.id)
+                    Some(id)
                 }
             })
-            .collect::<Vec<_>>();
+            .collect();
 
         if !ids.is_empty() {
-            repository
-                .delete_snapshots(&ids)?;
+            repository.delete_snapshots(&ids)?;
             patch_snapshot_cache(&ids, Vec::new());
         }
         Ok(skipped)
     })();
 
-    // 删除期间若有 listSnapshots 把旧索引缓存进来，收尾再清一次
+    // 删除期间若有 listSnapshots 把旧索引缓存进来，收尾再清一次；
+    // 快照缓存不清：失败通常只是 id 已不存在，清掉会让后续操作重读全量列表。
     invalidate_indexed_repo();
-    if outcome.is_err() {
-        invalidate_snapshot_cache();
-    }
     outcome
 }
 
