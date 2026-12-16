@@ -771,7 +771,7 @@ fn init_repo(
     // 本地路径和 remote:/rest:/opendal: 走同一个工厂，不再用文件系统判断仓库是否存在。
     // 建库要写 config / key，远端首次建目录可能慢，按重档给预算。
     let backends =
-        repository_backends(path, &with_budget(options, Budget::Bulk), Budget::Bulk, None)?;
+        repository_backends(path, &with_budget(options, Budget::Bulk), Budget::Bulk, None, false)?;
     let repo_opts = repo_options();
     let credentials = Credentials::password(password);
 
@@ -817,7 +817,7 @@ fn repo_layout(path: &str, options: &BTreeMap<String, String>) -> Result<RepoLay
     // 空目录会被判成缺件。config 在 = 完整仓库，不在 = 空目录（建不建库由主进程定）。
     // 只是读一个 config，算快操作
     let backends =
-        repository_backends(path, &with_budget(options, Budget::Fast), Budget::Fast, None)?;
+        repository_backends(path, &with_budget(options, Budget::Fast), Budget::Fast, None, false)?;
     let repository =
         Repository::new(&repo_options(), &backends)?;
 
@@ -1384,6 +1384,93 @@ impl WriteBackend for CancelBackend {
 
     fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> rustic_core::RusticResult<()> {
         self.check()?;
+        self.inner.remove(tpe, id, cacheable)
+    }
+}
+
+/// 整理仓库上传字节计数槽（Kotlin 侧 `PruneStage.TRANSFER_KEY` 必须一致）。
+const PRUNE_UPLOAD_STAGE: &str = "@upload";
+
+/// 本次整理已上传的字节数，开始时清零。
+static PRUNE_UPLOADED: AtomicU64 = AtomicU64::new(0);
+
+/// 整理远程仓库专用：每成功写完一个文件累加字节，写进上传槽供主进程算网速。
+/// 包在 [ErrorReportingBackend] 外层，重试成功才计一次。
+struct UploadCountingBackend {
+    inner: Arc<dyn WriteBackend>,
+}
+
+impl UploadCountingBackend {
+    fn new(inner: Arc<dyn WriteBackend>) -> Self {
+        Self { inner }
+    }
+}
+
+impl ReadBackend for UploadCountingBackend {
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+
+    fn list_with_size(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<(Id, u32)>> {
+        self.inner.list_with_size(tpe)
+    }
+
+    fn read_full(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<Bytes> {
+        self.inner.read_full(tpe, id)
+    }
+
+    fn read_partial(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+    ) -> rustic_core::RusticResult<Bytes> {
+        self.inner.read_partial(tpe, id, cacheable, offset, length)
+    }
+
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        self.inner.warmup_path(tpe, id)
+    }
+
+    fn list(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<Id>> {
+        self.inner.list(tpe)
+    }
+
+    fn needs_warm_up(&self) -> bool {
+        self.inner.needs_warm_up()
+    }
+
+    fn warm_up(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<()> {
+        self.inner.warm_up(tpe, id)
+    }
+}
+
+impl WriteBackend for UploadCountingBackend {
+    fn create(&self) -> rustic_core::RusticResult<()> {
+        self.inner.create()
+    }
+
+    fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        content: BytesList,
+    ) -> rustic_core::RusticResult<()> {
+        let size = content.size() as u64;
+        let started = Instant::now();
+        self.inner.write_bytes(tpe, id, cacheable, content)?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        // 单文件平均速度：主进程窗口还没铺开时兜底
+        let speed = if elapsed_ms > 0 { size * 1000 / elapsed_ms } else { 0 };
+        let total = PRUNE_UPLOADED.fetch_add(size, Ordering::Relaxed) + size;
+        clean_progress(|ctx| ctx.set_transferred(PRUNE_UPLOAD_STAGE, total, speed));
+        Ok(())
+    }
+
+    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> rustic_core::RusticResult<()> {
         self.inner.remove(tpe, id, cacheable)
     }
 }
@@ -2269,6 +2356,7 @@ fn repository_backends(
     options: &BTreeMap<String, String>,
     budget: Budget,
     cancel_generation: Option<u64>,
+    count_upload: bool,
 ) -> Result<RepositoryBackends, Failure> {
     // 必须在流水线构造前设置（窗口在构造时被读走）；这里是唯一同时知道本地/远程的地方。
     let remote = location.starts_with("remote:");
@@ -2300,10 +2388,16 @@ fn repository_backends(
     // 只有远程仓库需要「错误一产生就送达」：本地仓库没有连接可断，
     // 包一层只是多一次间接调用。repo_hot 原样透传，不改写冷热分层语义。
     let inner: Arc<dyn WriteBackend> = if location.starts_with("remote:") {
-        Arc::new(ErrorReportingBackend::new(
+        let reporting: Arc<dyn WriteBackend> = Arc::new(ErrorReportingBackend::new(
             backends.repository(),
             RetryPolicy::of(budget),
-        ))
+        ));
+        // 整理仓库才计上传字节：在错误上报层外层，重试成功只计一次
+        if count_upload {
+            Arc::new(UploadCountingBackend::new(reporting))
+        } else {
+            reporting
+        }
     } else {
         backends.repository()
     };
@@ -2402,8 +2496,9 @@ fn with_budget(
 
 /// 打开仓库（不需要索引，列表 / 改备注 / 整理 / 估算都够用）。
 ///
-/// 走 `new_with_progress`：备份时 rustic 内部的字节进度会经 [BridgeProgressBars]
-/// 写进共享内存。列表 / prune / check 这些操作没有挂进度端，emit 会静默跳过。
+/// 走 `new_with_progress`：rustic 内部的进度回调会经 [BridgeProgressBars] 写进共享内存。
+/// 只有当前操作装了进度端（备份 / 恢复 / 整理）才会写；没装或 stage 不在本次槽清单里，
+/// 写入会被静默丢弃。
 ///
 /// 缓存槽（[OPEN_REPO] / [OPEN_INDEXED] / [OPEN_BACKUP]）和独立开库的操作
 /// （[prune_repo] / [prune_estimate]）都走这一个函数；`cancel_generation` 只有估算传
@@ -2413,11 +2508,28 @@ fn open_repo(
     budget: Budget,
     cancel_generation: Option<u64>,
 ) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
+    open_repo_inner(config, budget, cancel_generation, false)
+}
+
+/// 整理仓库专用：和 [open_repo] 一样，只多挂一层远程上传计数。
+fn open_prune_repo(
+    config: &RepoConfig,
+) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
+    open_repo_inner(config, Budget::Bulk, None, true)
+}
+
+fn open_repo_inner(
+    config: &RepoConfig,
+    budget: Budget,
+    cancel_generation: Option<u64>,
+    count_upload: bool,
+) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
     let backends = repository_backends(
         &config.path,
         &with_budget(&config.options, budget),
         budget,
         cancel_generation,
+        count_upload,
     )?;
 
     let repository = Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)?
@@ -3556,6 +3668,8 @@ fn prune_options() -> PruneOptions {
 fn prune_repo() -> Result<(), Failure> {
     // 先取消可能还在跑的估算（正常情况下 clean_orphan_icons 已经取消过一次，这里兜底）
     PRUNE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    // 上传计数归零
+    PRUNE_UPLOADED.store(0, Ordering::SeqCst);
     let _gate = enter_write_gate();
 
     // 整理会重写 pack 和索引，缓存必须作废
@@ -3567,7 +3681,7 @@ fn prune_repo() -> Result<(), Failure> {
     // 且 prune_plan 自己会重读索引，to_indexed() 那遍索引白读（远程 ~1.6s），
     // 还会占着缓存槽的串行锁，和恢复 / 预热 / 估算互相等。
     let config = repo_config()?;
-    let repository = open_repo(&config, Budget::Bulk, None)?;
+    let repository = open_prune_repo(&config)?;
 
     let options = prune_options();
 
@@ -5148,6 +5262,20 @@ impl ProgressCtx {
             board.set_progress(stage, total, current);
         }
     }
+
+    /// 上传字节累计（整理远程仓库专用）。
+    fn set_transferred(&self, stage: &str, transferred: u64, speed: u64) {
+        if let Some(board) = &self.board {
+            board.set_transferred(stage, transferred, speed);
+        }
+    }
+
+    /// 当前槽清单里认不认得这个 stage。
+    fn has_stage(&self, stage: &str) -> bool {
+        self.board
+            .as_ref()
+            .is_some_and(|board| board.has_stage(stage))
+    }
 }
 
 // ==================== rustic 字节进度 ====================
@@ -5327,13 +5455,137 @@ impl BytesProgress {
 struct BridgeProgressBars;
 
 impl ProgressBars for BridgeProgressBars {
-    fn progress(&self, progress_type: ProgressType, _prefix: &str) -> Progress {
-        match progress_type {
-            // 只有字节进度值得上报。Spinner / Counter 是索引文件和收尾用的，
-            // 对用户没意义，而且频率高，写进环形缓冲只会把真正的进度挤掉。
-            ProgressType::Bytes => Progress::new(BytesProgress::default()),
-            _ => Progress::hidden(),
+    fn progress(&self, progress_type: ProgressType, prefix: &str) -> Progress {
+        Progress::new(BridgeProgress::new(progress_type, prefix))
+    }
+}
+
+/// rustic 内部每调一次 `progress_*()` 就建一条。
+///
+/// 三类进度都接，stage 名直接用 rustic 的前缀；前缀为空时等 `set_title` 补上
+/// （rustic 的 `to_indexed()` 就是 `progress_counter("")` + `set_title("reading index...")`）。
+/// 只有本次安装的槽清单（[`progress_slots::SlotBoard`] 的白名单）里的 stage 才会写进共享内存：
+/// - 备份 / 恢复的槽清单是快照类型，rustic 内部的计数 / 转圈前缀
+///   （`"reading snapshots..."` 等）对不上，自动丢弃，不影响原来的步骤表；
+/// - 整理仓库的槽清单是 Kotlin 侧 `PruneStage` 那几条前缀，快照类型对不上，不会串进备份步骤。
+///
+/// 字节进度是个历史特例：备份的字节前缀是 `"backing up..."`，不是步骤名，步骤名由
+/// Kotlin 写进 `CURRENT_STAGE`，所以前缀不在白名单里时回退到 `current_stage()`。
+#[derive(Debug)]
+struct BridgeProgress {
+    kind: ProgressType,
+    /// 槽里的 stage 名：创建时的前缀；前缀为空时由 `set_title` 填。
+    stage: Mutex<String>,
+    total: AtomicU64,
+    current: AtomicU64,
+    last_emit_ms: AtomicU64,
+}
+
+impl BridgeProgress {
+    fn new(kind: ProgressType, prefix: &str) -> Self {
+        let progress = Self {
+            kind,
+            stage: Mutex::new(prefix.to_string()),
+            total: AtomicU64::new(0),
+            current: AtomicU64::new(0),
+            last_emit_ms: AtomicU64::new(0),
+        };
+        // 白名单里的阶段一创建就先落一条 running：转圈类阶段（只有 finish，没有数值）
+        // 也能让读端知道已经走到这一步。
+        progress.announce();
+        progress
+    }
+
+    /// 当前槽里的 stage 名（前缀为空时可能还是空的，等 `set_title` 填）。
+    fn stage_name(&self) -> String {
+        self.stage.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// 新阶段开始：写一条 total / current 都是 0 的 running（只写白名单里的阶段）。
+    fn announce(&self) {
+        let stage = self.stage_name();
+        if stage.is_empty() {
+            return;
         }
+        let ctx = active_or_detached_progress();
+        if !ctx.has_stage(&stage) {
+            return;
+        }
+        ctx.set_progress(&stage, 0, 0);
+    }
+
+    fn emit(&self, force: bool) {
+        let now = elapsed_ms();
+        if !force {
+            let last = self.last_emit_ms.load(Ordering::Relaxed);
+            if now.saturating_sub(last) < PROGRESS_THROTTLE_MS {
+                return;
+            }
+        }
+        self.last_emit_ms.store(now, Ordering::Relaxed);
+
+        let Ok(guard) = ACTIVE_PROGRESS.lock() else {
+            return;
+        };
+        let Some(ctx) = guard.as_ref() else {
+            return;
+        };
+        let stage = self.stage.lock().map(|g| g.clone()).unwrap_or_default();
+        let target = if matches!(self.kind, ProgressType::Bytes) && !ctx.has_stage(&stage) {
+            // 备份 / 恢复的字节前缀不是槽名，步骤名由 CURRENT_STAGE 给出
+            current_stage()
+        } else if ctx.has_stage(&stage) {
+            stage
+        } else {
+            // 不在本次槽清单里的计数 / 转圈：直接丢弃，不写共享内存
+            return;
+        };
+        if target.is_empty() {
+            return;
+        }
+        ctx.set_progress(
+            &target,
+            self.total.load(Ordering::Relaxed),
+            self.current.load(Ordering::Relaxed),
+        );
+    }
+}
+
+impl RusticProgress for BridgeProgress {
+    /// 必须返回 false：`archiver` 里只有 `!p.is_hidden()` 才会去扫描源目录
+    /// 拿总字节数，返回 true 就永远没有分母。
+    fn is_hidden(&self) -> bool {
+        false
+    }
+
+    fn set_length(&self, len: u64) {
+        self.total.store(len, Ordering::Relaxed);
+        self.emit(true);
+    }
+
+    fn set_title(&self, title: &str) {
+        if title.is_empty() {
+            return;
+        }
+        let Ok(mut stage) = self.stage.lock() else {
+            return;
+        };
+        // 前缀已经给了 stage 的（备份的 "backing up..." 等）不被标题覆盖
+        if !stage.is_empty() {
+            return;
+        }
+        stage.push_str(title);
+        drop(stage);
+        self.announce();
+    }
+
+    fn inc(&self, inc: u64) {
+        self.current.fetch_add(inc, Ordering::Relaxed);
+        self.emit(false);
+    }
+
+    fn finish(&self) {
+        self.emit(true);
     }
 }
 
@@ -5853,7 +6105,7 @@ mod tests {
 
         // 用仓库 API 读回快照，确认两个源目录的内容都进去了
         let backends =
-            super::repository_backends(&repo, &Default::default(), super::Budget::Fast, None)
+            super::repository_backends(&repo, &Default::default(), super::Budget::Fast, None, false)
                 .unwrap();
         let mut options = rustic_core::RepositoryOptions::default();
         options.no_cache = true;
@@ -6482,6 +6734,171 @@ mod tests {
         assert_eq!(value["current"], 250);
         // 只收到字节进度、还没有步骤帧时，状态按「跑着」算
         assert_eq!(value["state"], "running");
+    }
+
+    /// 整理仓库的阶段进度：rustic 的计数 / 转圈 / 字节回调只看槽清单白名单，
+    /// 空前缀的阶段靠 `set_title` 补 stage；不在白名单里的前缀（备份内部的计数）不能写进槽。
+    #[test]
+    fn bridge_progress_maps_whitelisted_stages() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 整理仓库槽清单的顺序（和 Kotlin `PruneStage` 一致）
+        const PRUNE_STAGES: [&str; 4] = [
+            "reading index...",
+            "reading snapshots...",
+            "repacking...",
+            "rebuilding index...",
+        ];
+        let mut mem = test_region();
+        let ptr = mem.as_mut_ptr() as *mut u8;
+        set_current_stage("");
+        set_active_progress(Arc::new(unsafe { ProgressCtx::borrowed(ptr, &PRUNE_STAGES) }));
+
+        // 空前缀 + set_title：rustic 的 to_indexed() 就是这么报读索引的
+        let index = super::BridgeProgress::new(super::ProgressType::Counter, "");
+        index.set_title("reading index...");
+        index.set_length(4);
+        index.inc(1);
+        index.finish();
+
+        // 普通计数：前缀就是 stage
+        let snaps = super::BridgeProgress::new(super::ProgressType::Counter, "reading snapshots...");
+        snaps.set_length(569);
+        snaps.inc(3);
+        snaps.finish();
+
+        // 字节进度：前缀在白名单里就用前缀，不能被 CURRENT_STAGE 抢走
+        set_current_stage("user");
+        let repack = super::BridgeProgress::new(super::ProgressType::Bytes, "repacking...");
+        repack.set_length(1000);
+        repack.inc(250);
+        repack.finish();
+
+        // 转圈阶段只有 announce / finish，没有数值也要占位
+        let rebuild = super::BridgeProgress::new(super::ProgressType::Spinner, "rebuilding index...");
+        rebuild.finish();
+
+        // 不在白名单里的计数（备份内部前缀）：一格都不能写
+        let other = super::BridgeProgress::new(super::ProgressType::Counter, "getting snapshots...");
+        other.set_length(9);
+        other.finish();
+
+        clear_active_progress();
+        set_current_stage("");
+
+        let read = |slot: usize| -> serde_json::Value {
+            let (_, body) = unsafe { progress_slots::read_slot(ptr, slot) }.expect("这一格没写过");
+            serde_json::from_str(&String::from_utf8(body).unwrap()).unwrap()
+        };
+        let value = read(0);
+        assert_eq!(value["stage"], "reading index...", "{value}");
+        assert_eq!(value["total"], 4, "{value}");
+        assert_eq!(value["current"], 1, "总量来自 set_length，已处理量只按 inc 累加：{value}");
+        assert_eq!(value["state"], "running", "{value}");
+        let value = read(1);
+        assert_eq!(value["total"], 569, "{value}");
+        assert_eq!(value["current"], 3, "{value}");
+        let value = read(2);
+        assert_eq!(value["total"], 1000, "{value}");
+        assert_eq!(value["current"], 250, "{value}");
+        let value = read(3);
+        assert_eq!(value["stage"], "rebuilding index...", "{value}");
+        assert_eq!(value["state"], "running", "{value}");
+        for slot in PRUNE_STAGES.len()..progress_slots::SLOT_COUNT {
+            assert!(
+                unsafe { progress_slots::read_slot(ptr, slot) }.is_none(),
+                "不该写到第 {slot} 格"
+            );
+        }
+    }
+
+    /// 端到端：整理仓库时 rustic 的阶段前缀必须真的落进槽里，和 Kotlin `PruneStage` 对得上。
+    /// 改 rustic 版本后哪个前缀变了，这条会先红。
+    #[test]
+    fn prune_reports_stage_progress() {
+        let base =
+            std::env::temp_dir().join(format!("rustic-prune-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let repo_dir = base.join("repo");
+        let src = base.join("src");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello prune").unwrap();
+
+        let repo = repo_dir.to_string_lossy().to_string();
+        let _guard = setup_repo(&repo);
+
+        let request = BackupRequest {
+            items: vec![BackupItem {
+                stage: "user".to_string(),
+                label: "com.example:user".to_string(),
+                tags: vec!["com.example".to_string()],
+                sources: vec![src.to_string_lossy().to_string()],
+                as_path: None,
+                skip_reason: None,
+                description: None,
+                parent: None,
+                excludes: Vec::new(),
+                ignore_inode: false,
+            }],
+            excludes: Vec::new(),
+            batch: None,
+        };
+        backup_repo(&request, Arc::new(ProgressCtx::detached())).expect("backup 应该成功");
+        // 再备一次（内容变了）造出第二个索引文件：只有一个「太小」的索引文件时
+        // rustic 的 filter_index_files 会直接清空计划，走不到 rebuilding index
+        std::fs::write(src.join("a.txt"), b"hello prune again").unwrap();
+        backup_repo(&request, Arc::new(ProgressCtx::detached())).expect("第二次 backup 应该成功");
+
+        // 和 Kotlin `PruneStage.entries` 的顺序 / 字符串完全一致
+        const PRUNE_STAGES: [&str; 10] = [
+            "reading index...",
+            "reading snapshots...",
+            "finding used blobs...",
+            "getting packs from repository...",
+            "removing unindexed packs...",
+            "rebuilding index...",
+            "repacking...",
+            "removing old index files...",
+            "removing old data packs...",
+            "removing old tree packs...",
+        ];
+        let mut mem = test_region();
+        let ptr = mem.as_mut_ptr() as *mut u8;
+        set_current_stage("");
+        set_active_progress(Arc::new(unsafe { ProgressCtx::borrowed(ptr, &PRUNE_STAGES) }));
+        let result = super::prune_repo();
+        clear_active_progress();
+        result.expect("prune 应该成功");
+
+        let read = |stage: &str| -> Option<serde_json::Value> {
+            let slot = PRUNE_STAGES
+                .iter()
+                .position(|s| *s == stage)
+                .expect("测试阶段不在清单里");
+            let (_, body) = unsafe { progress_slots::read_slot(ptr, slot) }?;
+            serde_json::from_str(&String::from_utf8(body).unwrap()).ok()
+        };
+
+        // 只造了一个小备份，repack / 删数据包这些分支不会走到；前面这些必须走到
+        for stage in [
+            "reading index...",
+            "reading snapshots...",
+            "finding used blobs...",
+            "getting packs from repository...",
+            "rebuilding index...",
+            "removing old index files...",
+        ] {
+            let value = read(stage).unwrap_or_else(|| panic!("{stage} 没有写进槽"));
+            assert_eq!(value["stage"], stage, "{value}");
+            assert_eq!(value["state"], "running", "{value}");
+        }
+        // 读快照有真实分母（两次备份 = 2 个快照）且读完时已处理量跟上
+        let snaps = read("reading snapshots...").unwrap();
+        assert_eq!(snaps["total"], 2, "{snaps}");
+        assert_eq!(snaps["current"], 2, "{snaps}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 开始整理后，正在跑的估算必须能立刻停下：后端读写发现代数变了就报错。

@@ -11,12 +11,12 @@ import com.cc.libackupnext.util.AppLog
 import com.cc.libackupnext.util.KeepAwake
 
 /**
- * 备份 / 恢复 / 删除期间的常驻前台服务。
+ * 备份 / 恢复 / 整理仓库期间的常驻前台服务。
  *
  * 让进程保持在前台，否则应用切到后台几秒后就会被系统冻结；
  * 通过 [KeepAwake] 持一把 Partial WakeLock，屏幕熄灭 / 进入 Doze 时 CPU 不被挂起。
  *
- * 服务结束时释放 WakeLock；整理仓库这类不走服务的操作由调用方自行 acquire / release。
+ * 服务结束时释放 WakeLock；删除这类不走服务的操作由调用方自行 acquire / release。
  */
 class ProgressService : Service() {
 

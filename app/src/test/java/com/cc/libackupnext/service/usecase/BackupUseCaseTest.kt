@@ -145,7 +145,7 @@ class BackupUseCaseTest {
             description: String?
         ): Result<Unit> = TODO()
 
-        override suspend fun prune(): Result<Int> = TODO()
+        override suspend fun prune(onProgress: (BackupProgress) -> Unit): Result<Int> = TODO()
 
         override suspend fun estimatePrune(): Result<Long> = TODO()
     }

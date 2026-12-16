@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.cc.libackupnext.BuildConfig
+import com.cc.libackupnext.data.BackupProgress
 import com.cc.libackupnext.service.display.screenOnSetting
 import com.cc.libackupnext.ui.PageContentPadding
 import com.cc.libackupnext.ui.component.AppDialog
@@ -48,6 +49,7 @@ import com.cc.libackupnext.ui.dialog.PruneProgressDialog
 import com.cc.libackupnext.ui.util.AppIconStore
 import com.cc.libackupnext.ui.util.formatSize
 import com.cc.libackupnext.util.AppLog
+import com.cc.libackupnext.util.BackupNotifier
 import com.cc.libackupnext.util.KeepAwake
 import com.cc.libackupnext.util.LogReport
 import kotlinx.coroutines.Dispatchers
@@ -91,6 +93,10 @@ fun SettingsContent(
     // 整理仓库（prune）
     var showCleanConfirm by remember { mutableStateOf(false) }
     var cleaning by remember { mutableStateOf(false) }
+    // 整理仓库的当前阶段进度（null = 还没收到第一帧）
+    var pruneProgress by remember { mutableStateOf<BackupProgress?>(null) }
+    // 整理远程仓库时的上传网速（字节/秒）
+    var pruneSpeed by remember { mutableStateOf(0L) }
     // 可回收空间：null 表示还没算出来
     var reclaimable by remember { mutableStateOf<Long?>(null) }
     var estimating by remember { mutableStateOf(false) }
@@ -400,14 +406,34 @@ fun SettingsContent(
             onConfirm = {
                 showCleanConfirm = false
                 cleaning = true
+                pruneProgress = null
+                pruneSpeed = 0
                 scope.launch {
                     KeepAwake.acquire(context)
+                    BackupNotifier.startPrune(context)
                     val result = try {
                         // 彻底清理：repack 所有半空的包
-                        writer.prune()
+                        writer.prune { progress ->
+                            if (progress.state == BackupProgress.STATE_TRANSFER) {
+                                // 网速帧只改速度，不覆盖阶段进度、不刷通知
+                                pruneSpeed = progress.transferSpeed
+                            } else {
+                                pruneProgress = progress
+                                BackupNotifier.updatePrune(context, progress)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        // 协程被取消（页面销毁等）也要把 live 通知收掉，不能一直挂着
+                        BackupNotifier.finishPrune(context, failed = true, detail = t.message.orEmpty())
+                        throw t
                     } finally {
                         KeepAwake.release()
                     }
+                    BackupNotifier.finishPrune(
+                        context,
+                        failed = result.isFailure,
+                        detail = result.exceptionOrNull()?.message.orEmpty()
+                    )
                     cleaning = false
                     val removedIcons = result.getOrDefault(0)
                     AppLog.toastOnMain(when {
@@ -442,7 +468,7 @@ fun SettingsContent(
     }
 
     if (cleaning) {
-        PruneProgressDialog()
+        PruneProgressDialog(progress = pruneProgress, speed = pruneSpeed)
     }
 
     // 导出 / 恢复共用一个弹窗：失败原因就地显示，不再用 toast
