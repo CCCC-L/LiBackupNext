@@ -770,7 +770,8 @@ fn init_repo(
 ) -> Result<(), Failure> {
     // 本地路径和 remote:/rest:/opendal: 走同一个工厂，不再用文件系统判断仓库是否存在。
     // 建库要写 config / key，远端首次建目录可能慢，按重档给预算。
-    let backends = repository_backends(path, &with_budget(options, Budget::Bulk), Budget::Bulk)?;
+    let backends =
+        repository_backends(path, &with_budget(options, Budget::Bulk), Budget::Bulk, None)?;
     let repo_opts = repo_options();
     let credentials = Credentials::password(password);
 
@@ -815,7 +816,8 @@ fn repo_layout(path: &str, options: &BTreeMap<String, String>) -> Result<RepoLay
     // 200 + 空列表，keys/data/index/snapshots 的「列成功 = 存在」全是假阳性，
     // 空目录会被判成缺件。config 在 = 完整仓库，不在 = 空目录（建不建库由主进程定）。
     // 只是读一个 config，算快操作
-    let backends = repository_backends(path, &with_budget(options, Budget::Fast), Budget::Fast)?;
+    let backends =
+        repository_backends(path, &with_budget(options, Budget::Fast), Budget::Fast, None)?;
     let repository =
         Repository::new(&repo_options(), &backends)?;
 
@@ -1285,6 +1287,104 @@ impl WriteBackend for ErrorReportingBackend {
         cacheable: bool,
     ) -> rustic_core::RusticResult<()> {
         self.run("remove", || self.inner.remove(tpe, id, cacheable))
+    }
+}
+
+/// 估算取消代数：每开始一次整理就 +1。
+///
+/// 估算在开始时捕获它，后端每笔读写都比对；对不上就立刻报错退出（见 [CancelBackend]）。
+/// 用代数而不是布尔位：不用登记 / 注销在跑的估算，也不会把整理之后新发起的估算一起取消。
+static PRUNE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// 估算专用的取消层。
+///
+/// 估算的仓库是单独开的（不走 `OPEN_INDEXED` 缓存），所以这层只拦估算自己的读写，
+/// 不会误伤整理。取消时不走 [ErrorReportingBackend]：既不报断连帧，也不清缓存。
+struct CancelBackend {
+    inner: Arc<dyn WriteBackend>,
+    /// 创建时捕获的 [PRUNE_GENERATION]。
+    generation: u64,
+}
+
+impl CancelBackend {
+    fn new(inner: Arc<dyn WriteBackend>, generation: u64) -> Self {
+        Self { inner, generation }
+    }
+
+    fn check(&self) -> rustic_core::RusticResult<()> {
+        if PRUNE_GENERATION.load(Ordering::SeqCst) != self.generation {
+            return Err(cancelled_error());
+        }
+        Ok(())
+    }
+}
+
+impl ReadBackend for CancelBackend {
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+
+    fn list_with_size(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<(Id, u32)>> {
+        self.check()?;
+        self.inner.list_with_size(tpe)
+    }
+
+    fn read_full(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<Bytes> {
+        self.check()?;
+        self.inner.read_full(tpe, id)
+    }
+
+    fn read_partial(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+    ) -> rustic_core::RusticResult<Bytes> {
+        self.check()?;
+        self.inner.read_partial(tpe, id, cacheable, offset, length)
+    }
+
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        self.inner.warmup_path(tpe, id)
+    }
+
+    fn list(&self, tpe: FileType) -> rustic_core::RusticResult<Vec<Id>> {
+        self.check()?;
+        self.inner.list(tpe)
+    }
+
+    fn needs_warm_up(&self) -> bool {
+        self.inner.needs_warm_up()
+    }
+
+    fn warm_up(&self, tpe: FileType, id: &Id) -> rustic_core::RusticResult<()> {
+        self.check()?;
+        self.inner.warm_up(tpe, id)
+    }
+}
+
+impl WriteBackend for CancelBackend {
+    fn create(&self) -> rustic_core::RusticResult<()> {
+        self.check()?;
+        self.inner.create()
+    }
+
+    fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        content: BytesList,
+    ) -> rustic_core::RusticResult<()> {
+        self.check()?;
+        self.inner.write_bytes(tpe, id, cacheable, content)
+    }
+
+    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> rustic_core::RusticResult<()> {
+        self.check()?;
+        self.inner.remove(tpe, id, cacheable)
     }
 }
 
@@ -2168,6 +2268,7 @@ fn repository_backends(
     location: &str,
     options: &BTreeMap<String, String>,
     budget: Budget,
+    cancel_generation: Option<u64>,
 ) -> Result<RepositoryBackends, Failure> {
     // 必须在流水线构造前设置（窗口在构造时被读走）；这里是唯一同时知道本地/远程的地方。
     let remote = location.starts_with("remote:");
@@ -2185,6 +2286,7 @@ fn repository_backends(
     if let Some(path) = local_path(&effective) {
         let backend = LocalWriteBackend::new(path, backend_options)?;
         let inner: Arc<dyn WriteBackend> = Arc::new(backend);
+        let inner = wrap_cancel(inner, cancel_generation);
         // 预取线程要自己发请求，把底层后端留一份给窗口缓存（见 WindowCache::prefetch）
         DATA_WINDOWS.attach(inner.clone());
         return Ok(RepositoryBackends::new(
@@ -2205,6 +2307,8 @@ fn repository_backends(
     } else {
         backends.repository()
     };
+    // 取消层放在错误上报层外面：取消是主动退出，不该被当成断连去写帧 / 清缓存
+    let inner = wrap_cancel(inner, cancel_generation);
 
     // 整包缓存永远在最外层：它自己不产生 IO，只是把目录遍历时的分片读换成一次整包读，
     // 真正的读还是由下面这层发出去的（所以整包那次同样有超时、重试和断连上报）。
@@ -2213,6 +2317,17 @@ fn repository_backends(
         Arc::new(PackCachingBackend::new(inner)),
         backends.repo_hot(),
     ))
+}
+
+/// 需要取消能力（估算）时把底层后端包进 [CancelBackend]；其余操作原样返回。
+fn wrap_cancel(
+    inner: Arc<dyn WriteBackend>,
+    cancel_generation: Option<u64>,
+) -> Arc<dyn WriteBackend> {
+    match cancel_generation {
+        Some(generation) => Arc::new(CancelBackend::new(inner, generation)),
+        None => inner,
+    }
 }
 
 /// 远程仓库把 `remote:` 换成 `rest:{rest_url}`（rest_url 由主进程向
@@ -2285,16 +2400,25 @@ fn with_budget(
     options
 }
 
-/// 打开仓库（不需要索引，列表/改备注都够用）。
+/// 打开仓库（不需要索引，列表 / 改备注 / 整理 / 估算都够用）。
 ///
 /// 走 `new_with_progress`：备份时 rustic 内部的字节进度会经 [BridgeProgressBars]
 /// 写进共享内存。列表 / prune / check 这些操作没有挂进度端，emit 会静默跳过。
+///
+/// 缓存槽（[OPEN_REPO] / [OPEN_INDEXED] / [OPEN_BACKUP]）和独立开库的操作
+/// （[prune_repo] / [prune_estimate]）都走这一个函数；`cancel_generation` 只有估算传
+/// `Some`，其余传 `None`。
 fn open_repo(
     config: &RepoConfig,
     budget: Budget,
+    cancel_generation: Option<u64>,
 ) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
-    let backends =
-        repository_backends(&config.path, &with_budget(&config.options, budget), budget)?;
+    let backends = repository_backends(
+        &config.path,
+        &with_budget(&config.options, budget),
+        budget,
+        cancel_generation,
+    )?;
 
     let repository = Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)?
         .open(&Credentials::password(&config.password))?;
@@ -2401,7 +2525,7 @@ fn clear_repo_cache() {
 fn open_repo_cached() -> Result<Arc<Repository<rustic_core::OpenStatus>>, Failure> {
     let config = repo_config()?;
     let key = repo_key(&config);
-    OPEN_REPO.get_or_open(key, || Ok(Arc::new(open_repo(&config, Budget::Fast)?)))
+    OPEN_REPO.get_or_open(key, || Ok(Arc::new(open_repo(&config, Budget::Fast, None)?)))
 }
 
 /// 缓存里只留 UI 真用到的字段。
@@ -2783,7 +2907,7 @@ fn open_indexed_repo_cached() -> Result<Arc<Repository<rustic_core::IndexedFullS
     // 不能用 [open_repo_cached] 那份：它是 `Budget::Fast`，恢复必须 `Budget::Bulk`。
     // 预算跟着仓库走，混用等于把恢复的超时降级。
     OPEN_INDEXED.get_or_open_serialized(key, || {
-        Ok(Arc::new(open_repo(&config, Budget::Bulk)?.to_indexed()?))
+        Ok(Arc::new(open_repo(&config, Budget::Bulk, None)?.to_indexed()?))
     })
 }
 
@@ -2838,7 +2962,7 @@ fn open_backup_repo_cached(
 fn open_backup_repo(
     config: &RepoConfig,
 ) -> Result<Arc<Repository<rustic_core::IndexedIdsStatus>>, Failure> {
-    Ok(Arc::new(open_repo(config, Budget::Bulk)?.to_indexed_ids()?))
+    Ok(Arc::new(open_repo(config, Budget::Bulk, None)?.to_indexed_ids()?))
 }
 
 /// 只回跳过几条、不回 id：几百个 id 会撑爆 64KB 的帧，上层只要知道有没有东西被留下。
@@ -3320,6 +3444,8 @@ struct CleanupResponse {
 /// 图标快照不属于任何一次备份（它没有时间戳分组），所以按备份删的时候碰不到它；
 /// 应用的所有备份都删光之后，这个图标就变成了仓库里的垃圾，需要单独回收。
 fn clean_orphan_icons() -> Result<u32, Failure> {
+    // 整理仓库的第一步：先把可能还在跑的估算取消掉（估算自己开着仓库读索引 / 快照树）
+    PRUNE_GENERATION.fetch_add(1, Ordering::SeqCst);
     let _gate = enter_write_gate();
 
     // 和 prune 同属「整理仓库」，按重档给预算；快照列表直接用内存缓存
@@ -3428,6 +3554,8 @@ fn prune_options() -> PruneOptions {
 }
 
 fn prune_repo() -> Result<(), Failure> {
+    // 先取消可能还在跑的估算（正常情况下 clean_orphan_icons 已经取消过一次，这里兜底）
+    PRUNE_GENERATION.fetch_add(1, Ordering::SeqCst);
     let _gate = enter_write_gate();
 
     // 整理会重写 pack 和索引，缓存必须作废
@@ -3435,7 +3563,11 @@ fn prune_repo() -> Result<(), Failure> {
     invalidate_backup_repo();
     invalidate_snapshot_cache();
 
-    let repository = open_indexed_repo_cached()?;
+    // 自己开一份仓库，不走 OPEN_INDEXED：入口刚清过缓存，命中必然 miss，开完就丢；
+    // 且 prune_plan 自己会重读索引，to_indexed() 那遍索引白读（远程 ~1.6s），
+    // 还会占着缓存槽的串行锁，和恢复 / 预热 / 估算互相等。
+    let config = repo_config()?;
+    let repository = open_repo(&config, Budget::Bulk, None)?;
 
     let options = prune_options();
 
@@ -3456,9 +3588,15 @@ fn prune_repo() -> Result<(), Failure> {
 /// 只算不删：估算这次整理能回收多少字节。
 ///
 /// 算法：整包删除的字节 + 重打包时被丢弃的未使用字节 + 无引用的包文件。
+///
+/// 自己开一份仓库（不走 `OPEN_INDEXED` 缓存），有三个原因：
+/// - 整理一开始要能取消它：后端包了 [CancelBackend]，共用缓存的仓库就分不清哪笔读写是估算的；
+/// - 不占缓存槽的串行锁，点「开始整理」不会被估算正在做的读索引卡住；
+/// - `prune_plan` 本来就自己重新读一遍索引，不需要 `to_indexed()`。
 fn prune_estimate() -> Result<u64, Failure> {
-    // 只算不删，可以放心复用缓存（估算和真正整理之间通常只隔几秒）
-    let repository = open_indexed_repo_cached()?;
+    let generation = PRUNE_GENERATION.load(Ordering::SeqCst);
+    let config = repo_config()?;
+    let repository = open_repo(&config, Budget::Bulk, Some(generation))?;
 
     let options = prune_options();
     let plan = repository
@@ -5715,7 +5853,8 @@ mod tests {
 
         // 用仓库 API 读回快照，确认两个源目录的内容都进去了
         let backends =
-            super::repository_backends(&repo, &Default::default(), super::Budget::Fast).unwrap();
+            super::repository_backends(&repo, &Default::default(), super::Budget::Fast, None)
+                .unwrap();
         let mut options = rustic_core::RepositoryOptions::default();
         options.no_cache = true;
         let opened = rustic_core::Repository::new(&options, &backends)
@@ -6343,6 +6482,66 @@ mod tests {
         assert_eq!(value["current"], 250);
         // 只收到字节进度、还没有步骤帧时，状态按「跑着」算
         assert_eq!(value["state"], "running");
+    }
+
+    /// 开始整理后，正在跑的估算必须能立刻停下：后端读写发现代数变了就报错。
+    ///
+    /// 按 `prune_estimate()` 的搭法开仓库（独立仓库 + `CancelBackend`）：先确认没取消时
+    /// `prune_plan` 能跑通，再把代数 +1 模拟「点了开始整理」，同一份仓库上的读写必须报取消。
+    #[test]
+    fn prune_cancels_in_flight_estimate() {
+        use std::sync::atomic::Ordering;
+
+        let base = std::env::temp_dir().join(format!(
+            "rustic-estimate-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        let src = base.join("src");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello cancel").unwrap();
+
+        let repo = repo_dir.to_string_lossy().to_string();
+        let _guard = setup_repo(&repo);
+
+        let request = BackupRequest {
+            items: vec![BackupItem {
+                stage: "user".to_string(),
+                label: "com.example:user".to_string(),
+                tags: vec!["com.example".to_string()],
+                sources: vec![src.to_string_lossy().to_string()],
+                as_path: None,
+                skip_reason: None,
+                description: None,
+                parent: None,
+                excludes: Vec::new(),
+                ignore_inode: false,
+            }],
+            excludes: Vec::new(),
+            batch: None,
+        };
+        backup_repo(&request, Arc::new(ProgressCtx::detached())).expect("backup 应该成功");
+
+        let generation = super::PRUNE_GENERATION.load(Ordering::SeqCst);
+        let config = super::repo_config().unwrap();
+        let repository = super::open_repo(&config, super::Budget::Bulk, Some(generation)).unwrap();
+
+        repository
+            .prune_plan(&super::prune_options())
+            .expect("未取消时 prune_plan 应该成功");
+
+        // 模拟点「开始整理」：代数 +1
+        super::PRUNE_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let error = repository
+            .prune_plan(&super::prune_options())
+            .expect_err("整理开始后估算应该被取消");
+        assert!(
+            error.to_string().contains("cancelled"),
+            "取消错误应带 cancelled 标记：{error}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// 锁定 = `delete: never`：加锁后删除被拒、解锁后能删。顺带钉住
