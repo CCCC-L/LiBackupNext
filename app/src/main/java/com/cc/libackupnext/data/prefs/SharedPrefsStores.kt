@@ -70,12 +70,33 @@ private object Keys {
     const val REMOTE_PREFIX = "remote:"
 }
 
-/** 默认保留份数：当前这份 + 两次历史。 */
+/** 默认最大备份数：0 表示不限。 */
 const val DEFAULT_RETENTION_LIMIT = 0
 
 internal class SharedRepoPrefs(context: Context) : RepoPrefs {
 
     private val prefs = PrefsFile.of(context)
+
+    init {
+        migrateLegacyRetentionLimit()
+    }
+
+    /** 旧版全局最大备份数落到所有已有仓库记录上，再删旧 key。 */
+    private fun migrateLegacyRetentionLimit() {
+        if (!prefs.contains(Keys.RETENTION_LIMIT)) return
+        val legacy = prefs.getInt(Keys.RETENTION_LIMIT, DEFAULT_RETENTION_LIMIT)
+        val repos = runCatching {
+            prefs.getString(Keys.SAVED_REPOS, "[]").orEmpty()
+                .parseJson<List<SavedRepoDto>>().map { it.toModel() }
+        }.getOrNull() ?: return
+        prefs.edit {
+            putString(
+                Keys.SAVED_REPOS,
+                repos.map { it.copy(retentionLimit = legacy).toDto() }.toJsonText()
+            )
+            remove(Keys.RETENTION_LIMIT)
+        }
+    }
 
     override val location: String
         get() = prefs.getString(Keys.REPO_PATH, "").orEmpty()
@@ -150,6 +171,15 @@ internal class SharedRepoPrefs(context: Context) : RepoPrefs {
         writeSavedRepos(savedRepos.filter { it.location != location })
     }
 
+    override fun setRetentionLimit(location: String, limit: Int) {
+        val next = limit.coerceAtLeast(0)
+        val list = savedRepos
+        if (list.none { it.location == location && it.retentionLimit != next }) return
+        writeSavedRepos(list.map {
+            if (it.location == location) it.copy(retentionLimit = next) else it
+        })
+    }
+
     private fun writeSavedRepos(list: List<SavedRepo>) {
         prefs.edit {
             putString(Keys.SAVED_REPOS, list.map { it.toDto() }.toJsonText())
@@ -215,10 +245,6 @@ internal class SharedBackupPrefs(context: Context) : BackupPrefs {
     override var restoreSsaid: Boolean
         get() = prefs.getBoolean(Keys.RESTORE_SSAID, false)
         set(value) = prefs.edit { putBoolean(Keys.RESTORE_SSAID, value) }
-
-    override var retentionLimit: Int
-        get() = prefs.getInt(Keys.RETENTION_LIMIT, DEFAULT_RETENTION_LIMIT)
-        set(value) = prefs.edit { putInt(Keys.RETENTION_LIMIT, value) }
 
     override var fetchIconFromRepo: Boolean
         get() = prefs.getBoolean(Keys.FETCH_ICON_FROM_REPO, false)

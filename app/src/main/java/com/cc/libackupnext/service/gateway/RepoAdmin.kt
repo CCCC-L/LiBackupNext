@@ -54,6 +54,9 @@ interface RepoAdmin {
     /** 从「已添加仓库」清单里移除一条（含密码），不动仓库里的备份数据。 */
     fun removeSavedRepo(location: String)
 
+    /** 设置某个已保存仓库的最大备份数；`0` 表示不限。 */
+    fun setRetentionLimit(location: String, limit: Int)
+
     /**
      * 只测连接、不建库、不落盘：给仓库配置表单的「测试连接」用。
      *

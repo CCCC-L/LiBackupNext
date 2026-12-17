@@ -34,6 +34,10 @@ internal class RusticAdminGateway(
         repoPrefs.removeSavedRepo(location)
     }
 
+    override fun setRetentionLimit(location: String, limit: Int) {
+        repoPrefs.setRetentionLimit(location, limit)
+    }
+
     /**
      * 初始化 / 切换前测连。不加「连接测试失败：」前缀 —— RcloneClient 已归好类，
      * 再套一层只会让文案变长。
@@ -225,7 +229,10 @@ internal class RusticAdminGateway(
         return verifyRepository(location, password, options, allowInit = true).onSuccess {
             repoPrefs.replaceSavedRepo(
                 old.location,
-                SavedRepo.of(location, password, remote, form.name)
+                SavedRepo.of(
+                    location, password, remote, form.name,
+                    retentionLimit = old.retentionLimit
+                )
             )
             if (remote != null) syncRemoteRepos(remote)
             if (isCurrent) {

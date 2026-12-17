@@ -58,21 +58,25 @@ class ProgressService : Service() {
      *
      * 应用在后台时，直接 `NotificationManager.notify()` 更新「前台服务通知」在部分 ROM 上
      * 会被忽略（系统只认 [startForeground] 的更新），通知就卡在最后一次刷新的状态。
+     *
+     * @return 是否成功交给系统；失败时调用方退回普通 notify
      */
-    fun updateNotification(notification: Notification) {
-        runCatching {
+    fun updateNotification(notification: Notification): Boolean {
+        val result = runCatching {
             startForeground(
                 BackupNotifier.NOTIFICATION_ID,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             )
-        }.onFailure {
+        }
+        result.onFailure {
             // 通知刷新会反复走到这里，只在首次失败时落盘。
             if (!reportedUpdateFailure) {
                 reportedUpdateFailure = true
                 AppLog.e("通知", "更新前台通知失败", it)
             }
         }
+        return result.isSuccess
     }
 
     private var reportedUpdateFailure = false
