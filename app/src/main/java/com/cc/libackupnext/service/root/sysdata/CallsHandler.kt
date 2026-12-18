@@ -119,6 +119,7 @@ internal object CallsHandler : SystemDataHandler {
         CallLog.Calls.FEATURES,
         CallLog.Calls.PHONE_ACCOUNT_ID,
         CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME,
+        "phone_account_address",
         "simid",
         CallLog.Calls.POST_DIAL_DIGITS,
         CallLog.Calls.VIA_NUMBER
