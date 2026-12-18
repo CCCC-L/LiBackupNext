@@ -82,15 +82,19 @@ internal object CallsHandler : SystemDataHandler {
                 skipped++
                 continue
             }
-            rows += SystemDataQuery.valuesOf(row)
+            // 旧备份的卡槽列 sub_id 改名为 simid
+            rows += SystemDataQuery.valuesOf(row).apply {
+                row["sub_id"]?.let { put("simid", it) }
+                remove("sub_id")
+            }
         }
         if (rows.isEmpty()) return RestoreResult(0, skipped)
 
-        // 分块 bulkInsert 全写完：每块只走一次 binder，单条记录永远整行落在同一块里
+        // 分块 bulkInsert，单条记录不拆块
         val added = runCatching {
             ProviderAccess.bulkInsert(context, CallLog.Calls.CONTENT_URI, rows.toTypedArray())
         }.onFailure {
-            AppLog.w(TAG, "批量写入通话记录失败（${rows.size} 条）", it)
+            AppLog.w(TAG, "写入失败（${rows.size} 条）", it)
         }.getOrDefault(0).coerceAtLeast(0)
 
         return RestoreResult(added = added, skipped = skipped, failed = rows.size - added)
@@ -115,7 +119,7 @@ internal object CallsHandler : SystemDataHandler {
         CallLog.Calls.FEATURES,
         CallLog.Calls.PHONE_ACCOUNT_ID,
         CallLog.Calls.PHONE_ACCOUNT_COMPONENT_NAME,
-        "sub_id",
+        "simid",
         CallLog.Calls.POST_DIAL_DIGITS,
         CallLog.Calls.VIA_NUMBER
     )
