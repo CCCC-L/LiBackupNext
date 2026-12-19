@@ -2531,32 +2531,41 @@ const REPO_CACHE_IDLE: Duration = Duration::from_secs(600);
 /// 仓库内容变了不会从这里读到旧数据 —— 各层缓存由调用方在写操作后主动失效。
 struct RepoSlot<T> {
     inner: Mutex<Option<SlotEntry<T>>>,
+    /// 每次 [Self::clear] 递增：在途的打开结果代数对不上就不再写回。
+    generation: AtomicU64,
 }
 
 struct SlotEntry<T> {
     key: String,
     repo: Arc<T>,
     last_used: Instant,
+    generation: u64,
 }
 
 impl<T> RepoSlot<T> {
     const fn new() -> Self {
         Self {
             inner: Mutex::new(None),
+            generation: AtomicU64::new(0),
         }
     }
 
     /// 丢掉缓存：仓库内容变了 / 换仓库 / 备份失败时调。
+    /// 可能被持锁线程调用（`report()` 在 `open()` 里清），只推代数 + `try_lock`，不阻塞。
     fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.inner.try_lock() {
             *guard = None;
         }
     }
 
-    /// 在已持有的锁上查缓存：命中就刷新时间并返回，否则顺手清掉过期条目。
-    fn take(guard: &mut Option<SlotEntry<T>>, key: &str) -> Option<Arc<T>> {
+    /// 在已持有的锁上查缓存：命中也要求代数未变，否则清掉。
+    fn take(guard: &mut Option<SlotEntry<T>>, key: &str, generation: u64) -> Option<Arc<T>> {
         if let Some(entry) = guard.as_mut() {
-            if entry.key == key && entry.last_used.elapsed() < REPO_CACHE_IDLE {
+            if entry.generation == generation
+                && entry.key == key
+                && entry.last_used.elapsed() < REPO_CACHE_IDLE
+            {
                 entry.last_used = Instant::now();
                 return Some(entry.repo.clone());
             }
@@ -2565,26 +2574,36 @@ impl<T> RepoSlot<T> {
         None
     }
 
+    /// 写回缓存：打开期间被 `clear()` 过（代数变了）就不写。
+    fn store(&self, guard: &mut Option<SlotEntry<T>>, key: String, repo: &Arc<T>, generation: u64) {
+        if self.generation.load(Ordering::SeqCst) == generation {
+            *guard = Some(SlotEntry {
+                key,
+                repo: repo.clone(),
+                last_used: Instant::now(),
+                generation,
+            });
+        }
+    }
+
     /// 命中缓存直接复用；未命中时**在锁外**打开仓库再写回。
     fn get_or_open(
         &self,
         key: String,
         open: impl FnOnce() -> Result<Arc<T>, Failure>,
     ) -> Result<Arc<T>, Failure> {
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(repo) = Self::take(&mut guard, &key) {
+        let generation = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let generation = self.generation.load(Ordering::SeqCst);
+            if let Some(repo) = Self::take(&mut guard, &key, generation) {
                 return Ok(repo);
             }
-        }
+            generation
+        };
 
         let repo = open()?;
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = Some(SlotEntry {
-                key,
-                repo: repo.clone(),
-                last_used: Instant::now(),
-            });
-        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.store(&mut guard, key, &repo, generation);
         Ok(repo)
     }
 
@@ -2595,16 +2614,13 @@ impl<T> RepoSlot<T> {
         open: impl FnOnce() -> Result<Arc<T>, Failure>,
     ) -> Result<Arc<T>, Failure> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(repo) = Self::take(&mut guard, &key) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        if let Some(repo) = Self::take(&mut guard, &key, generation) {
             return Ok(repo);
         }
 
         let repo = open()?;
-        *guard = Some(SlotEntry {
-            key,
-            repo: repo.clone(),
-            last_used: Instant::now(),
-        });
+        self.store(&mut guard, key, &repo, generation);
         Ok(repo)
     }
 }
@@ -7034,5 +7050,31 @@ mod tests {
         assert!(list().is_empty(), "解锁后应该能删掉");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 打开期间触发 `clear()`（`report()` 会清缓存）：不能自锁，也不能写回。
+    #[test]
+    fn repo_slot_clear_during_open_does_not_deadlock_or_cache() {
+        let slot: super::RepoSlot<u32> = super::RepoSlot::new();
+        let opens = std::sync::atomic::AtomicUsize::new(0);
+        let bump = || opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        let first = slot
+            .get_or_open_serialized("k".into(), || {
+                bump();
+                slot.clear();
+                Ok(Arc::new(1u32))
+            })
+            .unwrap();
+        assert_eq!(*first, 1);
+
+        let second = slot
+            .get_or_open_serialized("k".into(), || {
+                bump();
+                Ok(Arc::new(2u32))
+            })
+            .unwrap();
+        assert_eq!(*second, 2);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
