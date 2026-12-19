@@ -156,15 +156,11 @@ internal class SharedRepoPrefs(context: Context) : RepoPrefs {
     override fun setSavedRepos(repos: List<SavedRepo>) = writeSavedRepos(repos)
 
     override fun addSavedRepo(record: SavedRepo) {
-        writeSavedRepos(savedRepos.filter { it.location != record.location } + record)
+        writeSavedRepos(savedRepos.upsertRepo(record))
     }
 
     override fun replaceSavedRepo(oldLocation: String, record: SavedRepo) {
-        writeSavedRepos(
-            savedRepos.filter {
-                it.location != oldLocation && it.location != record.location
-            } + record
-        )
+        writeSavedRepos(savedRepos.upsertRepo(record, oldLocation))
     }
 
     override fun removeSavedRepo(location: String) {
@@ -183,6 +179,29 @@ internal class SharedRepoPrefs(context: Context) : RepoPrefs {
     private fun writeSavedRepos(list: List<SavedRepo>) {
         prefs.edit {
             putString(Keys.SAVED_REPOS, list.map { it.toDto() }.toJsonText())
+        }
+    }
+}
+
+/**
+ * 仓库清单的唯一写入口：原位替换，新仓库追加到末尾。
+ *
+ * @param oldLocation 编辑前的旧位置：记录放回它原来的位置；不传（新增）或旧位置已不在
+ *   清单里时，按 [record.location] 原位替换，都没有才追加。
+ */
+internal fun List<SavedRepo>.upsertRepo(
+    record: SavedRepo,
+    oldLocation: String? = null
+): List<SavedRepo> {
+    // 锚点：优先旧位置，旧位置不在清单里（新增 / 兜底）就按新位置
+    val anchor = oldLocation?.takeIf { old -> any { it.location == old } } ?: record.location
+    if (none { it.location == anchor }) return this + record
+    return mapNotNull { item ->
+        when (item.location) {
+            anchor -> record
+            // 与别的记录同位置（B 改成 A 的目录）：删掉重复项，结果占锚点的位置
+            record.location -> null
+            else -> item
         }
     }
 }
