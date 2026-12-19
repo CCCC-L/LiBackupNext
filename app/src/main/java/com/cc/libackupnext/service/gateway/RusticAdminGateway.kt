@@ -164,6 +164,12 @@ internal class RusticAdminGateway(
             RemoteBackend.optionsFor(it, repo.protocol.uploadParallel(repo))
         }
 
+    /** 设为当前仓库：写当前凭据，并让下一次 service() 把新凭据注入到 root / Rust 侧。 */
+    private fun setCurrentRepo(location: String, password: String, options: String) {
+        repoPrefs.save(location, password, options)
+        invalidateCredentials()
+    }
+
     override suspend fun initRepository(
         path: String,
         password: String,
@@ -181,19 +187,16 @@ internal class RusticAdminGateway(
 
         // 切换是「接上已有仓库」，只有新建才允许在空目录里建库
         return verifyRepository(path, password, options, allowInit = !switching).onSuccess {
-            // 远程的 options 是本次会话的 rest_url（含随机 token），不能写进 RepoPrefs；
-            // 下次绑定会重新向 rclone 服务取地址。
-            repoPrefs.save(
-                path, password, if (remote == null) options else EMPTY_REQUEST
-            )
+            // 切换已有仓库不动清单记录，保留用户改过的名称和最大备份数
             if (!switching) {
                 repoPrefs.addSavedRepo(
                     SavedRepo.of(path, password, remote, remote?.name.orEmpty())
                 )
             }
             if (remote != null) syncRemoteRepos(remote)
-            // 成功才让下一次 service() 把新凭据注入到 root / Rust 侧
-            invalidateCredentials()
+            // 远程的 options 是本次会话的 rest_url（含随机 token），不能写进 RepoPrefs；
+            // 下次绑定会重新向 rclone 服务取地址。
+            setCurrentRepo(path, password, if (remote == null) options else EMPTY_REQUEST)
         }
     }
 
@@ -212,7 +215,8 @@ internal class RusticAdminGateway(
     override suspend fun updateSavedRepo(
         old: SavedRepo,
         form: RemoteRepo,
-        password: String
+        password: String,
+        switchTo: Boolean
     ): Result<Unit> {
         val location = form.location
         if (location.isBlank()) {
@@ -225,7 +229,6 @@ internal class RusticAdminGateway(
         val options = if (remote != null) {
             remoteOptions(remote).getOrElse { return Result.failure(it) }
         } else EMPTY_REQUEST
-        val savedOptions = if (remote == null) options else EMPTY_REQUEST
         val isCurrent = old.location == repoPrefs.location
         // 编辑已保存的仓库：目录改到空目录时按用户的选择就地建库，旧地址的数据不会跟着搬。
         return verifyRepository(location, password, options, allowInit = true).onSuccess {
@@ -237,9 +240,10 @@ internal class RusticAdminGateway(
                 )
             )
             if (remote != null) syncRemoteRepos(remote)
-            if (isCurrent) {
-                repoPrefs.save(location, password, savedOptions)
-                invalidateCredentials()
+            // 编辑当前仓库必须同步新凭据；编辑非当前仓库时由 switchTo 决定是否切过来
+            if (isCurrent || switchTo) {
+                // 本地没有额外 options；远程 rest_url 不落盘，下次 service() 现取
+                setCurrentRepo(location, password, EMPTY_REQUEST)
             }
         }
     }

@@ -41,11 +41,16 @@ interface RepoAdmin {
         switching: Boolean = false
     ): Result<Unit>
 
-    /** 编辑已添加的仓库：校验通过才更新清单；改的是当前仓库时同步当前凭据。 */
+    /**
+     * 编辑已添加的仓库：校验通过才更新清单；改的是当前仓库时同步当前凭据。
+     *
+     * @param switchTo 校验通过后同时切为当前仓库；编辑当前仓库时无论传什么都同步新凭据
+     */
     suspend fun updateSavedRepo(
         old: SavedRepo,
         form: RemoteRepo,
-        password: String
+        password: String,
+        switchTo: Boolean = false
     ): Result<Unit>
 
     /** 凭据需要重新对齐（初始化成功 / 服务重启）：下次调用重新注入真源。 */
