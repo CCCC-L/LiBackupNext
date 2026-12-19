@@ -160,7 +160,9 @@ internal class RusticAdminGateway(
 
     /** 远程配置每次重新向 rclone 服务取地址：URL 只在本次会话内有效，不落盘。 */
     private suspend fun remoteOptions(repo: RemoteRepo): Result<String> =
-        RcloneClient.ensureServe(repo).map { RemoteBackend.optionsFor(it) }
+        RcloneClient.ensureServe(repo).map {
+            RemoteBackend.optionsFor(it, repo.protocol.uploadParallel(repo))
+        }
 
     override suspend fun initRepository(
         path: String,

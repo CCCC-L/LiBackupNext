@@ -100,7 +100,7 @@ internal class RusticSession(
                     }
                     // 记 ensureServe 之后的代数：它自己也会 +1
                     injectedServe = RcloneClient.serveGeneration
-                    RemoteBackend.optionsFor(url)
+                    RemoteBackend.optionsFor(url, remoteRepo.protocol.uploadParallel(remoteRepo))
                 } else repoOptions
                 service.setRepo(repoPath, repoPassword, options)
                 injectedBinder = binder

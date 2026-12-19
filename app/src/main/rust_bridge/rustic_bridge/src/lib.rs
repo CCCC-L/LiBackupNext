@@ -51,6 +51,9 @@ use std::sync::OnceLock;
 /// 单独一个模块，是为了能脱离 Android 用 `cargo test` 验证 seqlock 的可见性。
 pub mod progress_slots;
 
+/// 写 pack 的并发上传层。
+mod parallel_pack;
+
 // ==================== native 崩溃留痕 ====================
 
 /// root 服务传进来的日志目录（filesDir/logs）。panic 时往这里追加 rust-panic.txt。
@@ -771,7 +774,7 @@ fn init_repo(
     // 本地路径和 remote:/rest:/opendal: 走同一个工厂，不再用文件系统判断仓库是否存在。
     // 建库要写 config / key，远端首次建目录可能慢，按重档给预算。
     let backends =
-        repository_backends(path, &with_budget(options, Budget::Bulk), Budget::Bulk, None, false)?;
+        repository_backends(path, &with_budget(options, Budget::Bulk), Budget::Bulk, None, false, false)?;
     let repo_opts = repo_options();
     let credentials = Credentials::password(password);
 
@@ -817,7 +820,7 @@ fn repo_layout(path: &str, options: &BTreeMap<String, String>) -> Result<RepoLay
     // 空目录会被判成缺件。config 在 = 完整仓库，不在 = 空目录（建不建库由主进程定）。
     // 只是读一个 config，算快操作
     let backends =
-        repository_backends(path, &with_budget(options, Budget::Fast), Budget::Fast, None, false)?;
+        repository_backends(path, &with_budget(options, Budget::Fast), Budget::Fast, None, false, false)?;
     let repository =
         Repository::new(&repo_options(), &backends)?;
 
@@ -2335,22 +2338,39 @@ impl WriteBackend for PackCachingBackend {
 const READAHEAD: usize = 0;
 const WINDOW: usize = 32;
 
+/// 私有选项：解析后摘掉，不透传给 rustic_backend。
+const OPT_UPLOAD_PARALLEL: &str = "upload_parallel";
+
+/// 上限 8：每个在飞 pack 32~45MB，再多内存扛不住。
+const MAX_UPLOAD_PARALLEL: usize = 8;
+
+/// 取走并夹到上限；缺省 / 非法按 1（串行）。
+fn take_upload_parallel(options: &mut BTreeMap<String, String>) -> usize {
+    options
+        .remove(OPT_UPLOAD_PARALLEL)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map_or(1, |n| n.clamp(1, MAX_UPLOAD_PARALLEL))
+}
+
 /// 交给 rustic_backend 现成的 RestBackend。自定义 option 不会透传给后端。
 /// 本地路径走 [LocalWriteBackend]，其余前缀（rest: / opendal:）照旧由 rustic_backend 分派。
 ///
 /// `remote:` 是本项目的逻辑前缀（不含端口和凭据）：先让 librclone 起一个只监听
 /// 127.0.0.1 的 restic 服务，再换成 `rest:<url>`。
+/// `allow_parallel` 只给备份和整理仓库开：在错误上报层外包一层并发上传，其余串行。
 fn repository_backends(
     location: &str,
     options: &BTreeMap<String, String>,
     budget: Budget,
     cancel_generation: Option<u64>,
     count_upload: bool,
+    allow_parallel: bool,
 ) -> Result<RepositoryBackends, Failure> {
     // 必须在流水线构造前设置（窗口在构造时被读走）。
     pariter::set_defaults(READAHEAD, WINDOW);
 
     let mut backend_options = options.clone();
+    let parallel = take_upload_parallel(&mut backend_options);
     let effective = effective_location(location, &mut backend_options)?;
 
     // 本地仓库换成自己的写后端：读写仍然全交给 rustic 的 LocalBackend，只把写文件前
@@ -2372,7 +2392,8 @@ fn repository_backends(
 
     // 只有远程仓库需要「错误一产生就送达」：本地仓库没有连接可断，
     // 包一层只是多一次间接调用。repo_hot 原样透传，不改写冷热分层语义。
-    let inner: Arc<dyn WriteBackend> = if location.starts_with("remote:") {
+    let remote = location.starts_with("remote:");
+    let chain: Arc<dyn WriteBackend> = if remote {
         let reporting: Arc<dyn WriteBackend> = Arc::new(ErrorReportingBackend::new(
             backends.repository(),
             RetryPolicy::of(budget),
@@ -2386,12 +2407,21 @@ fn repository_backends(
     } else {
         backends.repository()
     };
-    // 取消层放在错误上报层外面：取消是主动退出，不该被当成断连去写帧 / 清缓存
-    let inner = wrap_cancel(inner, cancel_generation);
+    // 取消层放在错误上报层外面：取消是主动退出，不该被当成断连去写帧 / 清缓存。
+    // 并发层只包写路径；预取窗口挂它下面那层，否则全局窗口槽会一直握着 worker。
+    let base = wrap_cancel(chain.clone(), cancel_generation);
+    let inner = if remote && allow_parallel && parallel > 1 {
+        wrap_cancel(
+            Arc::new(parallel_pack::ParallelPackBackend::new(chain, parallel)),
+            cancel_generation,
+        )
+    } else {
+        base.clone()
+    };
 
     // 整包缓存永远在最外层：它自己不产生 IO，只是把目录遍历时的分片读换成一次整包读，
     // 真正的读还是由下面这层发出去的（所以整包那次同样有超时、重试和断连上报）。
-    DATA_WINDOWS.attach(inner.clone());
+    DATA_WINDOWS.attach(base);
     Ok(RepositoryBackends::new(
         Arc::new(PackCachingBackend::new(inner)),
         backends.repo_hot(),
@@ -2493,14 +2523,14 @@ fn open_repo(
     budget: Budget,
     cancel_generation: Option<u64>,
 ) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
-    open_repo_inner(config, budget, cancel_generation, false)
+    open_repo_inner(config, budget, cancel_generation, false, false)
 }
 
-/// 整理仓库专用：和 [open_repo] 一样，只多挂一层远程上传计数。
+/// 整理仓库专用：远程上传计数 + pack 并发上传（repack 会写新 pack）。
 fn open_prune_repo(
     config: &RepoConfig,
 ) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
-    open_repo_inner(config, Budget::Bulk, None, true)
+    open_repo_inner(config, Budget::Bulk, None, true, true)
 }
 
 fn open_repo_inner(
@@ -2508,6 +2538,7 @@ fn open_repo_inner(
     budget: Budget,
     cancel_generation: Option<u64>,
     count_upload: bool,
+    allow_parallel: bool,
 ) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
     let backends = repository_backends(
         &config.path,
@@ -2515,6 +2546,7 @@ fn open_repo_inner(
         budget,
         cancel_generation,
         count_upload,
+        allow_parallel,
     )?;
 
     let repository = Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)?
@@ -3071,11 +3103,13 @@ fn open_backup_repo_cached(
     OPEN_BACKUP.get_or_open(key, || open_backup_repo(&config))
 }
 
-/// 打开带 id 索引的仓库（备份用）：和 [open_repo] 一样开仓库，只多一步 `to_indexed_ids`。
+/// 备份用：和 [open_repo] 一样，只多 `to_indexed_ids` 与 pack 并发上传。
 fn open_backup_repo(
     config: &RepoConfig,
 ) -> Result<Arc<Repository<rustic_core::IndexedIdsStatus>>, Failure> {
-    Ok(Arc::new(open_repo(config, Budget::Bulk, None)?.to_indexed_ids()?))
+    Ok(Arc::new(
+        open_repo_inner(config, Budget::Bulk, None, false, true)?.to_indexed_ids()?,
+    ))
 }
 
 /// 只回跳过几条、不回 id：几百个 id 会撑爆 64KB 的帧，上层只要知道有没有东西被留下。
@@ -5815,6 +5849,27 @@ mod tests {
         serde_json::from_str(&text).expect("正文不是合法 JSON")
     }
 
+    /// 私有选项解析后摘掉，值夹到 [1, 8]。
+    #[test]
+    fn upload_parallel_option_is_private_and_clamped() {
+        let parse = |value: Option<&str>| {
+            let mut map = std::collections::BTreeMap::new();
+            if let Some(value) = value {
+                map.insert(super::OPT_UPLOAD_PARALLEL.to_string(), value.to_string());
+            }
+            let n = super::take_upload_parallel(&mut map);
+            assert!(map.is_empty(), "私有选项不能漏给 rustic_backend");
+            n
+        };
+        assert_eq!(parse(None), 1);
+        assert_eq!(parse(Some("4")), 4);
+        assert_eq!(parse(Some(" 6 ")), 6);
+        assert_eq!(parse(Some("0")), 1);
+        assert_eq!(parse(Some("99")), super::MAX_UPLOAD_PARALLEL);
+        assert_eq!(parse(Some("abc")), 1);
+        assert_eq!(parse(Some("-2")), 1);
+    }
+
     /// Backtrace 是 Display 的最后一节，从源头截断，日志和 UI 都不再出现这一段。
     #[test]
     fn describe_error_drops_backtrace_section() {
@@ -6106,7 +6161,7 @@ mod tests {
 
         // 用仓库 API 读回快照，确认两个源目录的内容都进去了
         let backends =
-            super::repository_backends(&repo, &Default::default(), super::Budget::Fast, None, false)
+            super::repository_backends(&repo, &Default::default(), super::Budget::Fast, None, false, false)
                 .unwrap();
         let mut options = rustic_core::RepositoryOptions::default();
         options.no_cache = true;
