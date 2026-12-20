@@ -515,6 +515,21 @@ impl Reason {
         }
     }
 
+    /// [Reason::wire] 的反向：短路错误文本里带的就是这个值。
+    fn from_wire(wire: &str) -> Option<Self> {
+        Some(match wire {
+            "password" => Reason::Password,
+            "unreachable" => Reason::Unreachable,
+            "auth" => Reason::Auth,
+            "not_found" => Reason::NotFound,
+            "remote_http" => Reason::RemoteHttp,
+            "timeout" => Reason::Timeout,
+            "no_space" => Reason::NoSpace,
+            "corrupt_data" => Reason::CorruptData,
+            _ => return None,
+        })
+    }
+
     /// 传输层原因：和 Kotlin 的 `FailureReason.isTransport` 逐字对应。
     /// 只有这三类要立刻写 `interrupted` 帧并停掉写操作；密码错 / 数据损坏 / 磁盘满
     /// 是正常失败，走原来的响应路径即可。
@@ -1041,12 +1056,37 @@ fn repo_options() -> RepositoryOptions {
     options
 }
 
+/// 短路错误文本里的标记前缀：`(cancelled:<reason>[:<path>])`。
+/// 生产者见 [cancelled_error_marked]，解析见 [cancelled_classification]。
+const CANCELLED_MARKER: &str = "(cancelled:";
+
 /// cancel 之后的短路错误：文本带 rest 请求特征，`classify_error` 会归成 Unreachable，
 /// 所以即使中断帧没赶上、由 JNI 的响应路径先返回，主进程仍按断连处理。
+///
+/// 只给没有可复用分类的场景用（整理取消估算）；[ErrorReportingBackend] 已经报过
+/// 失败时改用 [cancelled_error_marked]。
 fn cancelled_error() -> Box<rustic_core::RusticError> {
     rustic_core::RusticError::new(
         rustic_core::ErrorKind::Other,
         "error sending request for url (cancelled)",
+    )
+}
+
+/// 带首个失败分类的短路错误。
+///
+/// 并发的在途线程拿到短路错误时，rayon 最终上抛的可能是它而不是最初那个 404；
+/// 不带上分类，`classify_error` 只能按文本兜底成 Unreachable，UI 就会把
+/// 「仓库里找不到文件」显示成「连接中断」。原因和路径编码进文本标记里，
+/// 由 [cancelled_classification] 解析。
+fn cancelled_error_marked(classified: &Classified) -> Box<rustic_core::RusticError> {
+    let reason = classified.reason.wire();
+    let body = match classified.path.as_deref() {
+        Some(path) => format!("{reason}:{path}"),
+        None => reason.to_string(),
+    };
+    rustic_core::RusticError::new(
+        rustic_core::ErrorKind::Other,
+        format!("error sending request for url {CANCELLED_MARKER}{body})"),
     )
 }
 
@@ -1139,6 +1179,9 @@ struct ErrorReportingBackend {
     reported: AtomicBool,
     /// 报过之后所有读写直接失败，让 archiver 快速收尾。
     cancel: AtomicBool,
+    /// 首个被分类的失败（在置 cancel 之前存下）：短路错误要带着它，
+    /// 否则最终上抛的短路错误会丢掉 404 的路径和原因。
+    first_failure: Mutex<Option<Classified>>,
 }
 
 impl ErrorReportingBackend {
@@ -1148,11 +1191,24 @@ impl ErrorReportingBackend {
             policy,
             reported: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
+            first_failure: Mutex::new(None),
         }
     }
 
     fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// 短路错误：已经报过失败时带上首个失败的原因 / 路径。
+    fn cancelled(&self) -> Box<rustic_core::RusticError> {
+        let first = self
+            .first_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match first.as_ref() {
+            Some(classified) => cancelled_error_marked(classified),
+            None => cancelled_error(),
+        }
     }
 
     /// 一次操作 + 重试，所有读写都从这里过。`what` 只进日志；
@@ -1163,7 +1219,7 @@ impl ErrorReportingBackend {
         mut op: impl FnMut() -> rustic_core::RusticResult<T>,
     ) -> rustic_core::RusticResult<T> {
         if self.is_cancelled() {
-            return Err(cancelled_error());
+            return Err(self.cancelled());
         }
         let started = Instant::now();
         let mut delay = self.policy.initial;
@@ -1214,6 +1270,8 @@ impl ErrorReportingBackend {
         if self.reported.swap(true, Ordering::SeqCst) {
             return;
         }
+        // 短路错误要复用这份分类，必须在置 cancel 之前存下
+        *self.first_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(classified);
         // 这是整条链路上唯一会留下原始错误的地方：置 cancel 之后所有请求都被短路成
         // "error sending request for url (cancelled)"，从那一刻起就再也看不出是谁先断的。
         rust_log(5, &format!("远程仓库失败（{reason:?}）：{error}"));
@@ -5738,6 +5796,10 @@ impl Classified {
 /// io kind → 文本兜底。认不出来返回 None，让主进程显示原文，不瞎猜。
 fn classify_error(error: &rustic_core::RusticError) -> Option<Classified> {
     let text = error.to_string();
+    // 短路错误本身没有状态码，原因和路径在文本标记里（见 [cancelled_error_marked]）
+    if let Some(classified) = cancelled_classification(&text) {
+        return Some(classified);
+    }
     if error.is_incorrect_password() {
         return Some(Classified::new(Reason::Password));
     }
@@ -5780,6 +5842,26 @@ fn classify_error(error: &rustic_core::RusticError) -> Option<Classified> {
         return Some(Classified::new(Reason::RemoteHttp));
     }
     None
+}
+
+/// 从短路错误文本里取回首个失败的分类：
+/// `error sending request for url (cancelled:not_found:data/25/…)`。
+/// 不带标记的 `(cancelled)`（整理取消估算）返回 None，仍按文本兜底成 Unreachable。
+fn cancelled_classification(text: &str) -> Option<Classified> {
+    let start = text.find(CANCELLED_MARKER)? + CANCELLED_MARKER.len();
+    let rest = &text[start..];
+    let end = rest.find(')')?;
+    let body = &rest[..end];
+    // 仓库布局的路径里不会出现 ':'，按第一个冒号切开即可
+    let (wire, path) = match body.split_once(':') {
+        Some((wire, path)) => (wire, Some(path)),
+        None => (body, None),
+    };
+    let reason = Reason::from_wire(wire)?;
+    Some(Classified::with_path(
+        reason,
+        path.filter(|p| !p.is_empty()).map(str::to_string),
+    ))
 }
 
 /// HTTP 状态码 → 原因。5xx 不动，仍归 [Reason::Unreachable]：
@@ -5897,10 +5979,10 @@ fn describe_error(error: &rustic_core::RusticError) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::{
-        backup_repo, classify_http_status, clear_active_progress, describe_error, init_repo,
-        object_path, progress_slots, read_frame_at, repo_layout, set_active_progress,
-        set_current_stage, set_repo, BackupItem, BackupRequest, BytesProgress, Failure,
-        ProgressCtx, Reason, WireError,
+        backup_repo, cancelled_error, cancelled_error_marked, classify_http_status,
+        clear_active_progress, describe_error, init_repo, object_path, progress_slots,
+        read_frame_at, repo_layout, set_active_progress, set_current_stage, set_repo,
+        BackupItem, BackupRequest, BytesProgress, Failure, ProgressCtx, Reason, WireError,
     };
     use rustic_core::RusticProgress;
     use std::sync::{Arc, Mutex};
@@ -5984,6 +6066,36 @@ mod tests {
         assert!(!classify_http_status(400, Some(&url)).reason.is_transport());
         // 没状态码以外的其他状态码不编原因
         assert_eq!(classify_http_status(302, Some(&url)).reason, Reason::Unreachable);
+    }
+
+    /// cancel 短路错误带着首个失败的分类：并发恢复里 rayon 先抛短路错误时，
+    /// 404 的路径不能退化成「连不上」。
+    #[test]
+    fn cancelled_error_keeps_first_failure_classification() {
+        let not_found = super::Classified::with_path(
+            Reason::NotFound,
+            Some("data/25/25fd1734".to_string()),
+        );
+        let marked = cancelled_error_marked(&not_found);
+        // 实际链路上还会被 "恢复 <id> 失败：" 这类上下文包一层
+        let wrapped = rustic_core::RusticError::new(
+            rustic_core::ErrorKind::Other,
+            format!("恢复 abc 失败：{marked}"),
+        );
+        let failure = describe_error(&wrapped);
+        assert_eq!(failure.reason, Some(Reason::NotFound));
+        assert_eq!(failure.path.as_deref(), Some("data/25/25fd1734"));
+
+        // 无路径的原因（4xx 拒绝请求）也能带回来
+        let rejected = super::Classified::new(Reason::RemoteHttp);
+        let marked = cancelled_error_marked(&rejected);
+        let failure = describe_error(&marked);
+        assert_eq!(failure.reason, Some(Reason::RemoteHttp));
+        assert_eq!(failure.path, None);
+
+        // 普通短路（整理取消估算）没有标记，仍按文本兜底成 Unreachable
+        let plain = cancelled_error();
+        assert_eq!(describe_error(&plain).reason, Some(Reason::Unreachable));
     }
 
     /// 路径从 URL 的 path 取，丢掉 scheme/host/端口；data/<id> 按 id 前两位还原分桶。
