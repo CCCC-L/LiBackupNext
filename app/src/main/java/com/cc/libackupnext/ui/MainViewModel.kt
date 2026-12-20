@@ -489,7 +489,7 @@ class MainViewModel(
 
                 val overviewResult = overviewDeferred.await()
                 overviewResult.onFailure { t ->
-                    if (BackendErrors.isConnectionLost(t)) {
+                    if (BackendErrors.stopsBatch(t)) {
                         AppLog.toastOnMain(
                             t.message ?: BackendErrors.REMOTE_INTERRUPTED_MESSAGE,
                             longToast = true
@@ -572,7 +572,7 @@ class MainViewModel(
                 .getOrDefault(emptyList())
         } else {
             reader.backupOverviewResult(names).onFailure { t ->
-                if (BackendErrors.isConnectionLost(t)) {
+                if (BackendErrors.stopsBatch(t)) {
                     AppLog.toastOnMain(
                         t.message ?: BackendErrors.REMOTE_INTERRUPTED_MESSAGE,
                         longToast = true

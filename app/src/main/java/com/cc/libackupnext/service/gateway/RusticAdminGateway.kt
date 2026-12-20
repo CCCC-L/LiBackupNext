@@ -136,7 +136,12 @@ internal class RusticAdminGateway(
             Result.failure(
                 session.remote.backendFailure(
                     "repoLayout",
-                    failureOf(response.error, response.reason, "读取仓库结构失败")
+                    failureOf(
+                        response.error,
+                        response.reason,
+                        "读取仓库结构失败",
+                        response.path
+                    )
                 )
             )
         }

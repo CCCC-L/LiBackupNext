@@ -388,13 +388,16 @@ fn is_locked(snapshot: &SnapshotFile) -> bool {
     snapshot.delete == DeleteOption::Never
 }
 
-/// 响应里统一的失败字段：成功时两个字段都不出现（`skip_serializing_if`）。
+/// 响应里统一的失败字段：成功时这些字段都不出现（`skip_serializing_if`）。
 #[derive(Serialize)]
 struct WireError {
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// 404 找不到的对象路径（远程仓库布局，如 `data/fo/fox…`）；其余原因不写。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
 }
 
 impl WireError {
@@ -402,6 +405,7 @@ impl WireError {
         Self {
             error: None,
             reason: None,
+            path: None,
         }
     }
 }
@@ -412,6 +416,7 @@ impl From<Failure> for WireError {
         Self {
             error: Some(failure.message),
             reason,
+            path: failure.path,
         }
     }
 }
@@ -483,6 +488,10 @@ enum Reason {
     Unreachable,
     /// 远程后端拒绝访问（HTTP 401 / 403）
     Auth,
+    /// 远程仓库里找不到需要的对象（HTTP 404）
+    NotFound,
+    /// 远程服务器拒绝了请求（HTTP 4xx，401/403/404 除外）
+    RemoteHttp,
     /// 超时
     Timeout,
     /// 磁盘满
@@ -498,6 +507,8 @@ impl Reason {
             Reason::Password => "password",
             Reason::Unreachable => "unreachable",
             Reason::Auth => "auth",
+            Reason::NotFound => "not_found",
+            Reason::RemoteHttp => "remote_http",
             Reason::Timeout => "timeout",
             Reason::NoSpace => "no_space",
             Reason::CorruptData => "corrupt_data",
@@ -510,6 +521,12 @@ impl Reason {
     fn is_transport(self) -> bool {
         matches!(self, Reason::Unreachable | Reason::Auth | Reason::Timeout)
     }
+
+    /// 要不要中止当前操作（写中断帧 + 置 cancel）：传输层失败之外，
+    /// 404 / 其他 4xx 也说明继续跑没有意义（缺件 / 被拒），但不算断连。
+    fn aborts_operation(self) -> bool {
+        self.is_transport() || matches!(self, Reason::NotFound | Reason::RemoteHttp)
+    }
 }
 
 /// 一次失败：原始文本 + 原因。
@@ -520,6 +537,8 @@ impl Reason {
 struct Failure {
     message: String,
     reason: Option<Reason>,
+    /// 404 时找不到的对象路径（远程仓库布局）；其余原因恒为 None。
+    path: Option<String>,
 }
 
 impl Failure {
@@ -527,6 +546,7 @@ impl Failure {
         Self {
             message: message.into(),
             reason: None,
+            path: None,
         }
     }
 
@@ -535,6 +555,7 @@ impl Failure {
         Self {
             message: format!("{prefix}{}", self.message),
             reason: self.reason,
+            path: self.path,
         }
     }
 
@@ -1184,17 +1205,18 @@ impl ErrorReportingBackend {
 
     /// 认不出来的错误（密码错 / 数据损坏 / 磁盘满）不上报、不取消：它们是正常失败。
     fn report(&self, error: &rustic_core::RusticError) {
-        let reason = match classify_error(error) {
-            Some(reason) if reason.is_transport() => reason,
+        let classified = match classify_error(error) {
+            Some(classified) if classified.reason.aborts_operation() => classified,
             _ => return,
         };
+        let reason = classified.reason;
         // 抢报告权：并发的在途请求会同时失败，只有第一个写帧
         if self.reported.swap(true, Ordering::SeqCst) {
             return;
         }
         // 这是整条链路上唯一会留下原始错误的地方：置 cancel 之后所有请求都被短路成
         // "error sending request for url (cancelled)"，从那一刻起就再也看不出是谁先断的。
-        rust_log(5, &format!("远程仓库断开（{reason:?}）：{error}"));
+        rust_log(5, &format!("远程仓库失败（{reason:?}）：{error}"));
         // 缓存的 Repository 握着这个实例，cancel 永不复位，先清掉。
         clear_repo_cache();
         invalidate_indexed_repo();
@@ -5694,40 +5716,55 @@ fn write_json<T: Serialize>(ptr: *mut u8, capacity: usize, value: &T) {
 
 // ==================== 失败原因判定 ====================
 
+/// 判定结果：原因 + 404 时找不到的对象路径。
+struct Classified {
+    reason: Reason,
+    path: Option<String>,
+}
+
+impl Classified {
+    fn new(reason: Reason) -> Self {
+        Self { reason, path: None }
+    }
+
+    fn with_path(reason: Reason, path: Option<String>) -> Self {
+        Self { reason, path }
+    }
+}
+
 /// 失败原因的唯一判定点（只有这里能看 error_code / io 类型 / source 链）。
 ///
-/// 顺序：官方 error_code → reqwest（在 io 外层，先判才能拿到 401/403）→
+/// 顺序：官方 error_code → reqwest（在 io 外层，先判才能拿到状态码）→
 /// io kind → 文本兜底。认不出来返回 None，让主进程显示原文，不瞎猜。
-fn classify_error(error: &rustic_core::RusticError) -> Option<Reason> {
+fn classify_error(error: &rustic_core::RusticError) -> Option<Classified> {
+    let text = error.to_string();
     if error.is_incorrect_password() {
-        return Some(Reason::Password);
+        return Some(Classified::new(Reason::Password));
     }
     // C003：解密后校验不一致 —— 数据损坏
     if error.is_code("C003") {
-        return Some(Reason::CorruptData);
+        return Some(Classified::new(Reason::CorruptData));
     }
 
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = cause {
         if let Some(http) = current.downcast_ref::<reqwest::Error>() {
-            return Some(match http.status().map(|status| status.as_u16()) {
-                Some(401) | Some(403) => Reason::Auth,
-                _ if http.is_timeout() => Reason::Timeout,
-                // 404 也归这里：仓库结构在打开前已经由主进程查过，open 阶段还拿不到
-                // 响应就是这条 rest 通道不通
-                _ => Reason::Unreachable,
+            return Some(match http.status() {
+                Some(status) => classify_http_status(status.as_u16(), http.url()),
+                None if http.is_timeout() => Classified::new(Reason::Timeout),
+                None => Classified::new(Reason::Unreachable),
             });
         }
         if let Some(io) = current.downcast_ref::<std::io::Error>() {
             // StorageFull 还没稳定，只能认 ENOSPC 和文本
             if io.raw_os_error() == Some(28) || io.to_string().contains("No space left on device")
             {
-                return Some(Reason::NoSpace);
+                return Some(Classified::new(Reason::NoSpace));
             }
             return match io.kind() {
-                std::io::ErrorKind::TimedOut => Some(Reason::Timeout),
+                std::io::ErrorKind::TimedOut => Some(Classified::new(Reason::Timeout)),
                 // 仓库里的文件缺失（keys / index / 快照 / pack）：数据不完整
-                std::io::ErrorKind::NotFound => Some(Reason::CorruptData),
+                std::io::ErrorKind::NotFound => Some(Classified::new(Reason::CorruptData)),
                 // 权限错不单独归类：root 进程不会遇到，真出现说明环境异常，交给原文兜底
                 _ => None,
             };
@@ -5736,14 +5773,49 @@ fn classify_error(error: &rustic_core::RusticError) -> Option<Reason> {
     }
 
     // 上游若换了错误包装方式，source 链里取不到类型时按文本兜底，只认特征明显的写法。
-    let text = error.to_string();
-    if text.contains("status server error")
-        || text.contains("status client error")
-        || text.contains("error sending request for url")
-    {
-        return Some(Reason::Unreachable);
+    if text.contains("status server error") || text.contains("error sending request for url") {
+        return Some(Classified::new(Reason::Unreachable));
+    }
+    if text.contains("status client error") {
+        return Some(Classified::new(Reason::RemoteHttp));
     }
     None
+}
+
+/// HTTP 状态码 → 原因。5xx 不动，仍归 [Reason::Unreachable]：
+/// rclone serve 只回 `http.StatusText(500)`，拿不到具体原因。
+fn classify_http_status(code: u16, url: Option<&reqwest::Url>) -> Classified {
+    match code {
+        401 | 403 => Classified::new(Reason::Auth),
+        404 => Classified::with_path(Reason::NotFound, url.and_then(object_path)),
+        500..=599 => Classified::new(Reason::Unreachable),
+        400..=499 => Classified::new(Reason::RemoteHttp),
+        _ => Classified::new(Reason::Unreachable),
+    }
+}
+
+/// 从报错 URL 的 path（`/data/<id>`）还原远端仓库布局：
+/// `data/<id>` → `data/<id前两位>/<id>`；其余类型平铺原样。
+/// 前面的 `http://***@127.0.0.1:端口` 一律不要。
+fn object_path(url: &reqwest::Url) -> Option<String> {
+    let path = url.path().trim_start_matches('/');
+    if path == "config" {
+        return Some("config".to_string());
+    }
+    let mut parts = path.splitn(2, '/');
+    let kind = parts.next()?;
+    let id = parts.next()?.trim_end_matches('/');
+    if id.is_empty() {
+        return None;
+    }
+    match kind {
+        "data" => Some(match id.get(..2) {
+            Some(prefix) => format!("data/{prefix}/{id}"),
+            None => format!("data/{id}"),
+        }),
+        "snapshots" | "index" | "keys" => Some(format!("{kind}/{id}")),
+        _ => None,
+    }
 }
 
 /// rustic 的错误全文里可能带 `http://user:pass@host/...` 形式的 rest_url，
@@ -5814,18 +5886,21 @@ fn describe_error(error: &rustic_core::RusticError) -> Failure {
     let full = if cleaned.is_empty() { text } else { cleaned };
     let message = redact_userinfo(&full);
 
+    let classified = classify_error(error);
     Failure {
         message,
-        reason: classify_error(error),
+        reason: classified.as_ref().map(|c| c.reason),
+        path: classified.and_then(|c| c.path),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        backup_repo, clear_active_progress, describe_error, init_repo, progress_slots,
-        read_frame_at, repo_layout, set_active_progress, set_current_stage, set_repo, BackupItem,
-        BackupRequest, BytesProgress, ProgressCtx, Reason,
+        backup_repo, classify_http_status, clear_active_progress, describe_error, init_repo,
+        object_path, progress_slots, read_frame_at, repo_layout, set_active_progress,
+        set_current_stage, set_repo, BackupItem, BackupRequest, BytesProgress, Failure,
+        ProgressCtx, Reason, WireError,
     };
     use rustic_core::RusticProgress;
     use std::sync::{Arc, Mutex};
@@ -5885,6 +5960,79 @@ mod tests {
         assert!(!text.contains("RUST_BACKTRACE"), "{text}");
         // 认不出原因时不能硬猜一个类别：主进程会拿原文兜底，编错了比不编更糟
         assert_eq!(failure.reason, None, "{text}");
+    }
+
+    /// 404 单独归类并带路径；401/403 不变；5xx 不动仍归连不上；其他 4xx 归拒绝请求。
+    #[test]
+    fn classify_http_status_maps_code_and_path() {
+        let url = reqwest::Url::parse("http://user:pass@127.0.0.1:1234/data/foxxxaskdjfasa")
+            .expect("url");
+        let not_found = classify_http_status(404, Some(&url));
+        assert_eq!(not_found.reason, Reason::NotFound);
+        assert_eq!(not_found.path.as_deref(), Some("data/fo/foxxxaskdjfasa"));
+        // 404 停批但不算断连
+        assert!(not_found.reason.aborts_operation());
+        assert!(!not_found.reason.is_transport());
+
+        assert_eq!(classify_http_status(401, Some(&url)).reason, Reason::Auth);
+        assert_eq!(classify_http_status(403, Some(&url)).reason, Reason::Auth);
+        assert_eq!(classify_http_status(500, Some(&url)).reason, Reason::Unreachable);
+        assert_eq!(classify_http_status(503, Some(&url)).reason, Reason::Unreachable);
+        assert_eq!(classify_http_status(400, Some(&url)).reason, Reason::RemoteHttp);
+        assert_eq!(classify_http_status(429, Some(&url)).reason, Reason::RemoteHttp);
+        assert!(classify_http_status(400, Some(&url)).reason.aborts_operation());
+        assert!(!classify_http_status(400, Some(&url)).reason.is_transport());
+        // 没状态码以外的其他状态码不编原因
+        assert_eq!(classify_http_status(302, Some(&url)).reason, Reason::Unreachable);
+    }
+
+    /// 路径从 URL 的 path 取，丢掉 scheme/host/端口；data/<id> 按 id 前两位还原分桶。
+    #[test]
+    fn object_path_follows_repo_layout() {
+        let path = |s: &str| object_path(&reqwest::Url::parse(s).expect("url"));
+        assert_eq!(
+            path("http://***@127.0.0.1:1234/data/abcdef").as_deref(),
+            Some("data/ab/abcdef")
+        );
+        assert_eq!(
+            path("http://127.0.0.1:1234/snapshots/abcdef").as_deref(),
+            Some("snapshots/abcdef")
+        );
+        assert_eq!(
+            path("http://127.0.0.1:1234/index/abcdef").as_deref(),
+            Some("index/abcdef")
+        );
+        assert_eq!(
+            path("http://127.0.0.1:1234/keys/abcdef").as_deref(),
+            Some("keys/abcdef")
+        );
+        assert_eq!(path("http://127.0.0.1:1234/config").as_deref(), Some("config"));
+        assert_eq!(path("http://127.0.0.1:1234/data/"), None);
+        assert_eq!(path("http://127.0.0.1:1234/other/abcdef"), None);
+        assert_eq!(path("http://127.0.0.1:1234/"), None);
+    }
+
+    /// 协议透传 path；加前缀上下文后 path 不丢；非 404 不写 path。
+    #[test]
+    fn wire_error_carries_path_and_context_keeps_it() {
+        let failure = Failure {
+            message: "boom".into(),
+            reason: Some(Reason::NotFound),
+            path: Some("data/fo/abc".into()),
+        }
+        .context("备份 data 失败：");
+        let json = serde_json::to_string(&WireError::from(failure)).expect("json");
+        assert!(json.contains("\"reason\":\"not_found\""), "{json}");
+        assert!(json.contains("\"path\":\"data/fo/abc\""), "{json}");
+        assert!(json.contains("备份 data 失败：boom"), "{json}");
+
+        let auth = serde_json::to_string(&WireError::from(Failure {
+            message: "x".into(),
+            reason: Some(Reason::Auth),
+            path: None,
+        }))
+        .expect("json");
+        assert!(!auth.contains("path"), "{auth}");
     }
 
     /// 凭据现在是进程级静态状态，测试必须串行跑，否则会互相覆盖仓库路径。

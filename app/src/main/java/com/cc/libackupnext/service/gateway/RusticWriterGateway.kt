@@ -510,7 +510,12 @@ internal class RusticWriterGateway(
             if (!response.ok) {
                 return@withContext Result.failure(
                     session.remote.error(
-                        failureOf(response.error, response.reason, "清理孤立图标失败")
+                        failureOf(
+                            response.error,
+                            response.reason,
+                            "清理孤立图标失败",
+                            response.path
+                        )
                     )
                 )
             }
@@ -531,7 +536,12 @@ internal class RusticWriterGateway(
             } else {
                 Result.failure(
                     session.remote.error(
-                        failureOf(response.error, response.reason, "估算可回收空间失败")
+                        failureOf(
+                            response.error,
+                            response.reason,
+                            "估算可回收空间失败",
+                            response.path
+                        )
                     )
                 )
             }

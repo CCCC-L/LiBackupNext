@@ -62,23 +62,25 @@ object RcloneClient : DirectoryBrowser {
         val raw = invoke(getService())
         val envelope = runCatching { raw.parseJson<OkResponse>() }
             .getOrDefault(OkResponse(ok = false, error = raw))
+        val reason = if (envelope.ok) {
+            null
+        } else {
+            RcloneFailureClassifier.classify(envelope.error ?: raw)
+        }
         val brief = BackendMessage.record(
             source = BackendSource.RCLONE,
             raw = raw,
             error = envelope.error,
             ok = envelope.ok,
             label = label,
-            reason = if (envelope.ok) {
-                null
-            } else {
-                RcloneFailureClassifier.classify(envelope.error ?: raw)
-            }
+            reason = reason
         )
         if (!envelope.ok) {
             throw BackendFailureException(
                 message = brief.text.ifBlank { "远程操作失败" },
                 detail = brief.detail,
-                cause = BackendRawException(BackendSource.RCLONE, raw)
+                cause = BackendRawException(BackendSource.RCLONE, raw),
+                reason = reason
             )
         }
         raw
