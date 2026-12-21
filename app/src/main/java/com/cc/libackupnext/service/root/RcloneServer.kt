@@ -33,6 +33,9 @@ object RcloneServer {
     /** 告诉 Rust panic hook 往哪个目录写 rust-panic.txt。 */
     private external fun nativeSetLogDir(path: String): Int
 
+    /** 详细日志开关：控制 rclone 的日志级别（关=ERROR，开=NOTICE）。 */
+    private external fun nativeSetVerbose(verbose: Boolean): Int
+
     class Service : RootBinderService() {
         override fun createBinder(context: Context): IBinder = Impl(context).apply { initialize() }
     }
@@ -55,6 +58,12 @@ object RcloneServer {
                     nativeSetLogDir(logDir.absolutePath)
                 }.onFailure { AppLog.w(TAG, "set rclone log dir failed", it) }
             }
+        }
+
+        override fun setVerbose(enabled: Boolean) {
+            if (nativeError != null) return
+            runCatching { nativeSetVerbose(enabled) }
+                .onFailure { AppLog.w(TAG, "nativeSetVerbose failed", it) }
         }
 
         override fun listDirs(request: String): String {

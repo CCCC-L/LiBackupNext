@@ -20,6 +20,7 @@ import kotlinx.coroutines.withContext
 import com.cc.libackupnext.service.IRcloneService
 import com.cc.libackupnext.service.root.RcloneServer
 import com.cc.libackupnext.service.root.RootServiceManager
+import com.cc.libackupnext.service.root.VerboseSync
 import com.cc.libackupnext.service.browse.LocalVolumes
 import com.cc.libackupnext.util.AppLog
 import java.util.concurrent.atomic.AtomicLong
@@ -44,11 +45,18 @@ object RcloneClient : DirectoryBrowser {
     @Volatile
     private var timeoutsReported = false
 
+    /** 详细日志开关推给 :rclone（控制 rclone 自身日志级别），按 binder 缓存。 */
+    private val verboseSync = VerboseSync<IRcloneService>(
+        binderOf = { it.asBinder() },
+        push = { service, enabled -> service.setVerbose(enabled) },
+    )
+
     /** serve 换代计数：root 只有一个 serve 槽，任何仓库调 [ensureServe] 都可能顶掉当前的。 */
     private val serveGenerationCounter = AtomicLong()
     val serveGeneration: Long get() = serveGenerationCounter.get()
 
-    private suspend fun getService(): IRcloneService = manager.getService()
+    private suspend fun getService(): IRcloneService =
+        manager.getService().also { verboseSync.sync(it) }
 
     /**
      * 所有 AIDL 调用的唯一出口：完整响应写日志（rclone 先脱敏），
@@ -174,11 +182,12 @@ object RcloneClient : DirectoryBrowser {
                 ?: error("启动远程服务失败")
         }
         // 绑定 :rclone 的耗时也算在里面：它和 serve/start 的 10s 是两段
-        AppLog.i(
-            TAG,
-            "ensureServe 结束，总耗时 ${System.currentTimeMillis() - startedAt}ms，" +
-                    "结果=${if (result.isSuccess) "成功" else "失败"}"
-        )
+        val elapsed = System.currentTimeMillis() - startedAt
+        if (result.isSuccess) {
+            AppLog.d(TAG, "ensureServe 结束，总耗时 ${elapsed}ms，结果=成功")
+        } else {
+            AppLog.w(TAG, "ensureServe 结束，总耗时 ${elapsed}ms，结果=失败")
+        }
         // 配置在 :root 里设，读回来打一条日志 —— 字段名写错时 rclone 会静默忽略
         if (result.isSuccess) reportTimeoutsOnce()
         result
@@ -189,7 +198,7 @@ object RcloneClient : DirectoryBrowser {
         if (timeoutsReported) return
         timeoutsReported = true
         runCatching { getService().configReport() }
-            .onSuccess { AppLog.i(TAG, "rclone 超时配置 $it") }
+            .onSuccess { AppLog.d(TAG, "rclone 超时配置 $it") }
             .onFailure { AppLog.w(TAG, "读取 rclone 超时配置失败", it) }
     }
 

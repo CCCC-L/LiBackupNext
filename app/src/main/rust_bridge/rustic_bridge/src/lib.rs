@@ -24,7 +24,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use jni::objects::{JByteBuffer, JObject, JString};
-use jni::sys::jint;
+use jni::sys::{jboolean, jint};
 use jni::EnvUnowned;
 use rustic_backend::choose::BackendOptions;
 use rustic_backend::local::LocalBackend;
@@ -58,6 +58,21 @@ mod parallel_pack;
 
 /// root 服务传进来的日志目录（filesDir/logs）。panic 时往这里追加 rust-panic.txt。
 static LOG_DIR: OnceLock<String> = OnceLock::new();
+
+/// 详细日志开关：主进程经 AIDL 推过来。只控制调优埋点（[rust_log_debug]）落不落盘，
+/// 错误 / 重试 / 断连照常记录。默认关，:root 重启后等主进程下次推送恢复。
+static VERBOSE: AtomicBool = AtomicBool::new(false);
+
+/// `RusticServer.nativeSetVerbose(verbose: Boolean): Int`
+#[no_mangle]
+pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeSetVerbose<'local>(
+    _env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    verbose: jboolean,
+) -> jint {
+    VERBOSE.store(verbose, Ordering::Relaxed);
+    0
+}
 
 /// `RusticServer.nativeSetLogDir(path: String): Int`
 #[no_mangle]
@@ -149,6 +164,13 @@ fn android_log_fatal(text: &str) {
 fn rust_log(prio: i32, text: &str) {
     rust_log_platform(prio, text);
     rust_log_file(prio, text);
+}
+
+/// 调优埋点专用：只在「详细日志」打开时写（文件 + logcat），关着直接返回。
+fn rust_log_debug(text: &str) {
+    if VERBOSE.load(Ordering::Relaxed) {
+        rust_log(4, text);
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -2018,10 +2040,10 @@ impl WindowCache {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.pack_sizes = sizes;
         drop(state);
-        rust_log(
-            4,
-            &format!("恢复包长表：{packs} 个包 / {} MiB（按索引算，不发请求）", covered / (1024 * 1024)),
-        );
+        rust_log_debug(&format!(
+            "恢复包长表：{packs} 个包 / {} MiB（按索引算，不发请求）",
+            covered / (1024 * 1024)
+        ));
     }
 
     /// 仓库换了（路径 / 密码 / 后端）：表是按上一个仓库的索引算的，直接丢掉。
@@ -3082,17 +3104,14 @@ fn load_all_snapshots() -> Result<Arc<Vec<CachedSnapshot>>, Failure> {
     drop(full);
     drop(hex_ids);
 
-    rust_log(
-        4,
-        &format!(
-            "读快照列表：{} 个 / {}ms（开仓库 {}ms / 列目录 {}ms / 读文件 {}ms）",
-            snapshots.len(),
-            started.elapsed().as_millis(),
-            open_ms,
-            list_ms,
-            read_ms,
-        ),
-    );
+    rust_log_debug(&format!(
+        "读快照列表：{} 个 / {}ms（开仓库 {}ms / 列目录 {}ms / 读文件 {}ms）",
+        snapshots.len(),
+        started.elapsed().as_millis(),
+        open_ms,
+        list_ms,
+        read_ms,
+    ));
 
     if SNAPSHOT_GENERATION.load(Ordering::SeqCst) == generation {
         let mut guard = SNAPSHOT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -3147,10 +3166,10 @@ fn open_indexed_repo_cached() -> Result<Arc<Repository<rustic_core::IndexedFullS
 fn warm_indexed_repo() -> Result<(), Failure> {
     let started = Instant::now();
     open_indexed_repo_cached()?;
-    rust_log(
-        4,
-        &format!("预热索引：{}ms", started.elapsed().as_millis()),
-    );
+    rust_log_debug(&format!(
+        "预热索引：{}ms",
+        started.elapsed().as_millis()
+    ));
     Ok(())
 }
 
@@ -3964,14 +3983,11 @@ fn resolve_trees<S: rustic_core::IndexedFull + Sync>(repository: &Repository<S>,
         // 键用 `to_string()`，和 SnapshotInfo.id 的写法保持一致 —— 请求里的 id 就是它
         cache.insert(snapshot.id.to_string(), snapshot.tree);
     }
-    rust_log(
-        4,
-        &format!(
-            "批量取快照：{} 个 id / {}ms",
-            missing.len(),
-            started.elapsed().as_millis()
-        ),
-    );
+    rust_log_debug(&format!(
+        "批量取快照：{} 个 id / {}ms",
+        missing.len(),
+        started.elapsed().as_millis()
+    ));
 }
 
 /// 取一个快照的根 tree：先查缓存，查不到才走网络。
@@ -4016,13 +4032,10 @@ fn restore_snapshots(request: &RestoreRequest) -> Result<(), Failure> {
     let open_ms = started.elapsed().as_millis();
 
     // 前置开销落在 [restore_snapshot] 的计时窗口**外面**，混进总耗时就是个黑洞
-    rust_log(
-        4,
-        &format!(
-            "恢复前置：等闸门 {gate_ms}ms / 开仓库（含读索引）{}ms",
-            open_ms - gate_ms
-        ),
-    );
+    rust_log_debug(&format!(
+        "恢复前置：等闸门 {gate_ms}ms / 开仓库（含读索引）{}ms",
+        open_ms - gate_ms
+    ));
 
     if !request.siblings.is_empty() {
         resolve_trees(repository.as_ref(), &request.siblings);
@@ -4047,14 +4060,11 @@ fn restore_snapshots(request: &RestoreRequest) -> Result<(), Failure> {
             &bytes,
         );
         let all_ms = item_at.elapsed().as_millis();
-        rust_log(
-            4,
-            &format!(
-                "恢复 item {}：取快照 {snap_ms}ms / 解包 {}ms",
-                item.stage,
-                all_ms - snap_ms
-            ),
-        );
+        rust_log_debug(&format!(
+            "恢复 item {}：取快照 {snap_ms}ms / 解包 {}ms",
+            item.stage,
+            all_ms - snap_ms
+        ));
         outcome.map_err(|e| e.context(format!("恢复 {} 失败：", item.id)))?;
     }
 
@@ -4228,7 +4238,8 @@ fn reset_restore_slots() {
 }
 
 /// 每路线程的处理数 / 首末时刻。`wall_ms` 是墙钟，用来换算成「第几秒」。
-fn log_restore_slots(wall_ms: u128) {    let mut items = Vec::new();
+fn log_restore_slots(wall_ms: u128) {
+    let mut items = Vec::new();
     let mut tails = Vec::new();
     for slot in &RESTORE_SLOTS {
         let count = slot.items.load(Ordering::Relaxed);
@@ -4242,15 +4253,12 @@ fn log_restore_slots(wall_ms: u128) {    let mut items = Vec::new();
         ));
     }
     let busy = items.len();
-    rust_log(
-        4,
-        &format!(
-            "恢复分片：{busy} 路真的分到活 / 墙钟 {:.1}s\n  各路线程处理数：{}\n  各路末件时刻：{}",
-            wall_ms as f64 / 1000.0,
-            items.join(" "),
-            tails.join(" ")
-        ),
-    );
+    rust_log_debug(&format!(
+        "恢复分片：{busy} 路真的分到活 / 墙钟 {:.1}s\n  各路线程处理数：{}\n  各路末件时刻：{}",
+        wall_ms as f64 / 1000.0,
+        items.join(" "),
+        tails.join(" ")
+    ));
 }
 
 /// 把 [WINDOW_TRACE] 画成一条并发曲线：每 500ms 一格，格内「在飞请求数 × 毫秒」
@@ -4279,16 +4287,13 @@ fn log_window_trace(origin_ms: u64, wall_ms: u128) {
     }
     let mut spent: Vec<u32> = trace.iter().map(|(_, ms)| *ms).collect();
     spent.sort_unstable();
-    rust_log(
-        4,
-        &format!(
-            "恢复并发曲线（每 500ms 的在飞请求数）：{}\n  单次请求 p50 {}ms / p90 {}ms / max {}ms",
-            profile.join(" "),
-            spent[spent.len() / 2],
-            spent[spent.len() * 9 / 10],
-            spent[spent.len() - 1]
-        ),
-    );
+    rust_log_debug(&format!(
+        "恢复并发曲线（每 500ms 的在飞请求数）：{}\n  单次请求 p50 {}ms / p90 {}ms / max {}ms",
+        profile.join(" "),
+        spent[spent.len() / 2],
+        spent[spent.len() * 9 / 10],
+        spent[spent.len() - 1]
+    ));
 }
 
 fn restore_file<S: rustic_core::IndexedFull + Sync>(
@@ -4764,14 +4769,11 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
         // 块数：和「下载 MiB」一除就是平均 blob 大小（这一笔是 12.5 KiB）。
         let blobs: usize = layout.windows_all.iter().map(Vec::len).sum();
         let plan = window_plan(&seq, &layout.windows_all);
-        rust_log(
-            4,
-            &format!(
-                "恢复读序：{} 个文件 / {blobs} 个块按窗口重排 / {} 个窗口要预取",
-                seq.len(),
-                plan.len()
-            ),
-        );
+        rust_log_debug(&format!(
+            "恢复读序：{} 个文件 / {blobs} 个块按窗口重排 / {} 个窗口要预取",
+            seq.len(),
+            plan.len()
+        ));
 
         reset_restore_slots();
         if let Ok(mut trace) = WINDOW_TRACE.lock() {
@@ -4845,22 +4847,19 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
         let calls = WINDOW_NET_CALLS.load(Ordering::Relaxed) - net_before.1;
         let wall_s = (phase.elapsed().as_millis() as f64 / 1000.0 - walk_ms as f64 / 1000.0)
             .max(0.001);
-        rust_log(
-            4,
-            &format!(
-                "恢复窗口读：{reads} 次窗口 / {hits} 次命中 / 发出 {calls} 次请求，\
-                 合计 {net_s:.1}s 平均 {:.0}ms（墙钟 {wall_s:.1}s → 有效并发 {:.1}）\
-                 \n  下载 {waste_mib:.0} MiB / 不同窗口 {distinct} 个 / 淘汰 {evicts} 次\
-                 / 缓存里还没被用过的 {unserved} 个（预取领先上限 {PREFETCH_LEAD}）",
-                net_s * 1000.0 / calls.max(1) as f64,
-                net_s / wall_s,
-                waste_mib = (WINDOW_BYTES.load(Ordering::Relaxed) - waste_before.0) as f64
-                    / (1024.0 * 1024.0),
-                distinct = DATA_WINDOWS.distinct_loaded(),
-                evicts = WINDOW_EVICTS.load(Ordering::Relaxed) - waste_before.1,
-                unserved = DATA_WINDOWS.unserved(),
-            ),
-        );
+        rust_log_debug(&format!(
+            "恢复窗口读：{reads} 次窗口 / {hits} 次命中 / 发出 {calls} 次请求，\
+             合计 {net_s:.1}s 平均 {:.0}ms（墙钟 {wall_s:.1}s → 有效并发 {:.1}）\
+             \n  下载 {waste_mib:.0} MiB / 不同窗口 {distinct} 个 / 淘汰 {evicts} 次\
+             / 缓存里还没被用过的 {unserved} 个（预取领先上限 {PREFETCH_LEAD}）",
+            net_s * 1000.0 / calls.max(1) as f64,
+            net_s / wall_s,
+            waste_mib = (WINDOW_BYTES.load(Ordering::Relaxed) - waste_before.0) as f64
+                / (1024.0 * 1024.0),
+            distinct = DATA_WINDOWS.distinct_loaded(),
+            evicts = WINDOW_EVICTS.load(Ordering::Relaxed) - waste_before.1,
+            unserved = DATA_WINDOWS.unserved(),
+        ));
 
         ops = (
             (RESTORE_BLOB_NANOS.load(Ordering::Relaxed) - ops_before.0) as f64 / 1e9,
@@ -4904,25 +4903,19 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
     // 一段三段。遍历那段不读数据字节（只读 tree 包），写盘那段才是真正在下载；
     // 收尾是权限 / 时间 / 删多余，全在本地。分不清这三段就会以为「网络慢」。
     let total_ms = phase.elapsed().as_millis();
-    rust_log(
-        4,
-        &format!(
-            "恢复分段：遍历 {walk_ms}ms / 写盘 {data_ms}ms / 收尾 {}ms",
-            total_ms - walk_ms - data_ms
-        ),
-    );
+    rust_log_debug(&format!(
+        "恢复分段：遍历 {walk_ms}ms / 写盘 {data_ms}ms / 收尾 {}ms",
+        total_ms - walk_ms - data_ms
+    ));
     // 写盘那一段的收支：两个数都是各线程相加，除以线程数才是平均每路花了多少。
     // 「等块」远大于「落盘」就是被网络卡住（加并发/放大窗口），反过来就是被本地
     // 文件系统卡住（减每次文件的系统调用），两种改法完全不同。
-    rust_log(
-        4,
-        &format!(
-            "恢复开销：等块 {:.1}s / 落盘 {:.1}s（{pool_threads} 路相加，墙钟 {:.1}s）",
-            ops.0,
-            ops.1,
-            data_ms as f64 / 1000.0
-        ),
-    );
+    rust_log_debug(&format!(
+        "恢复开销：等块 {:.1}s / 落盘 {:.1}s（{pool_threads} 路相加，墙钟 {:.1}s）",
+        ops.0,
+        ops.1,
+        data_ms as f64 / 1000.0
+    ));
 
     Ok(())
 }

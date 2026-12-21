@@ -112,7 +112,8 @@ internal class RemoteCallHandler(
         detail: String?,
         cause: Throwable
     ): Throwable {
-        AppLog.e(TAG, "远程仓库连接中断：$message", cause)
+        // 已归类的传输错误：栈是固定路径，原始错误在 RusticResponse / rustic.log 里
+        AppLog.e(TAG, "远程仓库连接中断：$message")
         onCredentialsStale()
         return RemoteInterruptedException(message, detail, cause)
     }

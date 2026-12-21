@@ -101,13 +101,8 @@ internal class AndroidMediaRescanner(
         val collected = collectViaRoot(dir)
 
         val files = collected.files
-        // 与 collectViaRoot 的条数相同，合并成一条
-        AppLog.i(
-            TAG,
-            "媒体索引：$dir 找到 ${files.size} 个（物理 ${MediaPath.physical(dir)}，" +
-                    "截断=${collected.truncated}）"
-        )
         if (files.isEmpty()) {
+            AppLog.i(TAG, "媒体索引：$dir 没有文件（截断=${collected.truncated}）")
             return@withContext RescanResult(0, 0, collected.truncated, false)
         }
 
@@ -135,7 +130,12 @@ internal class AndroidMediaRescanner(
             onProgress?.invoke(offset, files.size)
         }
 
-        AppLog.i(TAG, "媒体索引：$dir 登记 $indexed/${files.size}")
+        // 一次扫描只记一条：找到多少 / 登记多少 / 是否超时
+        AppLog.i(
+            TAG,
+            "媒体索引：$dir 登记 $indexed/${files.size}（物理 ${MediaPath.physical(dir)}，" +
+                    "截断=${collected.truncated}${if (timedOut) "，超时提前收手" else ""}）"
+        )
         RescanResult(indexed, files.size, collected.truncated, timedOut)
     }
 

@@ -51,7 +51,8 @@ internal class RusticReaderGateway(
                     "读取备份概况失败",
                     response.path
                 )
-                AppLog.e("备份概况", failure.message)
+                // 本地失败退化成空列表，这是唯一一条记录；远程下面 remote.error 会经 record 再记
+                if (!repoPrefs.isRemote) AppLog.e("备份概况", failure.message)
                 // 远程的失败归一一次（传输层失败会停掉旧 serve，让下次请求重建连接），
                 // 作为 Result.failure 交给 UI 决定怎么提示；本地读失败仍退化为空列表
                 if (repoPrefs.isRemote) {

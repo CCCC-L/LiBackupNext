@@ -457,7 +457,6 @@ fun AppBackupScreen(
                     session.finish(1, 1)
                     backupError = outcome.error.message ?: "备份失败"
                     backupErrorDetail = BackendErrors.detailOf(outcome.error)
-                    AppLog.e("备份", backupError ?: "备份失败", outcome.error)
                 }
 
                 is OperationOutcome.Interrupted -> {
@@ -466,7 +465,6 @@ fun AppBackupScreen(
                     // 断连也要说清是哪一种：HTTP 500 / 连接被拒 / rclone 的原话
                     backupError = outcome.error.message
                     backupErrorDetail = BackendErrors.detailOf(outcome.error)
-                    AppLog.e("备份", "远程仓库连接中断", outcome.error)
                 }
             }
         }
@@ -650,7 +648,6 @@ fun AppBackupScreen(
                     session.finish(1, 1)
                     backupError = outcome.error.message ?: "恢复失败"
                     backupErrorDetail = BackendErrors.detailOf(outcome.error)
-                    AppLog.e("恢复", backupError ?: "恢复失败", outcome.error)
                 }
 
                 is OperationOutcome.Interrupted -> {
@@ -658,7 +655,6 @@ fun AppBackupScreen(
                     connectionInterrupted = true
                     backupError = outcome.error.message
                     backupErrorDetail = BackendErrors.detailOf(outcome.error)
-                    AppLog.e("恢复", "远程仓库连接中断", outcome.error)
                 }
             }
         }

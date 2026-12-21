@@ -4,6 +4,14 @@ package com.cc.libackupnext.service;
 interface IRcloneService {
 
   /**
+   * 详细日志开关：主进程按设置页的「详细日志」推过来。
+   *
+   * 关时把 rclone 日志级别抬到 ERROR（屏蔽「找不到 .rclone.conf」这类 NOTICE 噪音），
+   * 开时恢复 NOTICE。下次全局配置下发时生效。
+   */
+  void setVerbose(boolean enabled);
+
+  /**
    * 列一层子目录（本地 / 远程共用），可先在该层建一个文件夹。
    *
    * @param request JSON：{lib, fs, path, create?, fixup?}。fixup 是本地外部存储里

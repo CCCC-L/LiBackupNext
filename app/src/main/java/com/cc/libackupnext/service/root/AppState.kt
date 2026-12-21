@@ -20,9 +20,13 @@ import com.cc.libackupnext.service.json.toJsonText
 import com.topjohnwu.superuser.Shell
 import dev.rikka.tools.refine.Refine
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** 本文件统一的日志 tag。 */
 private const val TAG = "AppState"
+
+/** 「找不到 MediaProvider」只告警一次：批量恢复时每次 fixup 都会走到这里。 */
+private val mediaProviderWarned = AtomicBoolean(false)
 
 /** 待机分组：完全允许后台行为。只有系统（电池白名单）能给，应用自己 set 会抛异常。 */
 private const val STANDBY_BUCKET_EXEMPTED = 5
@@ -329,7 +333,7 @@ private val EMULATED_VOLUME = Regex("""^/(?:storage/emulated|data/media)/(\d+)(?
 internal fun externalStorageOwner(context: Context, path: String): Pair<Int, Int> {
     val userId = EMULATED_VOLUME.find(path)?.groupValues?.get(1)?.toIntOrNull()
     val uid = userId?.let { packageUid(context, MEDIA_PROVIDER_PACKAGE, it) }
-    if (userId != null && uid == null) {
+    if (userId != null && uid == null && mediaProviderWarned.compareAndSet(false, true)) {
         AppLog.w(TAG, "找不到 MediaProvider，外部存储归属退回 media_rw")
     }
     return (uid ?: MEDIA_RW_GID) to MEDIA_RW_GID
@@ -384,10 +388,10 @@ internal fun fixupTree(
 
     val result = runCatching { Shell.cmd(script).exec() }.getOrNull()
     if (result == null || !result.isSuccess) {
-        // 归属改不过去应用会读不到自己的数据，必须让用户看见
+        // 归属改不过去应用会读不到自己的数据，必须让用户看见；栈是固定路径，不附
         val detail = result?.err?.joinToString(" ").orEmpty()
             .ifBlank { "退出码 ${result?.code ?: -1}" }
-        AppLog.e("恢复", "修改文件归属失败：$path（$detail）", IllegalStateException(detail))
+        AppLog.e("恢复", "修改文件归属失败：$path（$detail）")
         return false
     }
     return true

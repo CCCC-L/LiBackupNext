@@ -104,8 +104,9 @@ internal class RusticRestoreSupport(
         if (!target.exists() && !target.mkdirs()) return null
 
         fixupTree(target, uid, gid, parentContext, dirMode)
-        // 解包（网络 + 写盘）和归属（chown/chcon 各一遍全树）成本曲线完全不同，分开记
-        AppLog.i(
+        // 解包（网络 + 写盘）和归属（chown/chcon 各一遍全树）成本曲线完全不同，分开记；
+        // 属调优埋点，只在详细日志里落盘
+        AppLog.d(
             "恢复",
             "落盘 $stage：解包 ${restored - startedAt}ms / 归属 ${System.currentTimeMillis() - restored}ms"
         )

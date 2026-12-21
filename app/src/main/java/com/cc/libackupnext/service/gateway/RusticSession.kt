@@ -8,6 +8,7 @@ import com.cc.libackupnext.service.rclone.RcloneClient
 import com.cc.libackupnext.service.rclone.RemoteBackend
 import com.cc.libackupnext.service.root.RootServiceManager
 import com.cc.libackupnext.service.root.RusticServer
+import com.cc.libackupnext.service.root.VerboseSync
 import com.cc.libackupnext.util.AppLog
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -53,6 +54,11 @@ internal class RusticSession(
     /** 注入时的 serve 代数：别的仓库调过 ensureServe 就作废。 */
     private var injectedServe = -1L
 
+    private val verboseSync = VerboseSync<IRusticService>(
+        binderOf = { it.asBinder() },
+        push = { service, enabled -> service.setVerbose(enabled) },
+    )
+
     /** 自身 Application：取 cacheDir / 自身 APK 路径用，不读全局单例。 */
     val application: Application get() = app
 
@@ -81,11 +87,12 @@ internal class RusticSession(
         val service = binder()
         credentialLock.withLock {
             val binder = service.asBinder()
+            verboseSync.sync(service)
             val stale = injectedBinder !== binder || injectedVersion != credentialVersion ||
                 remoteRepo != null && injectedServe != RcloneClient.serveGeneration
             if (stale) {
                 // 只记「注入了凭据」，绝不能把密码写进日志
-                AppLog.i(TAG, "绑定 root 服务，注入仓库凭据")
+                AppLog.d(TAG, "绑定 root 服务，注入仓库凭据")
                 // rest_url 由 rclone 临时起 serve 取回，含随机 token，绝不落盘。
                 val options = if (remoteRepo != null) {
                     // serve 起不来算传输层失败（后面每笔都会失败，必须停批）；

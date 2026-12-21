@@ -151,6 +151,9 @@ object RusticServer {
     /** 告诉 Rust panic hook 往哪个目录写 rust-panic.txt（panic=abort 前留痕）。 */
     private external fun nativeSetLogDir(path: String): Int
 
+    /** 详细日志开关：只控制 Rust 侧调优埋点是否写入 rustic.log。 */
+    private external fun nativeSetVerbose(verbose: Boolean): Int
+
     /**
      * 把仓库地址、密码和后端选项写进 Rust 侧的静态凭据，顺便清掉三个仓库缓存。
      *
@@ -270,6 +273,13 @@ object RusticServer {
                 .onFailure { AppLog.e(TAG, "nativeSetRepo failed", it) }
         }
 
+        /** 主进程推详细日志开关；Rust 侧默认关，重启后由下次推送恢复。 */
+        override fun setVerbose(enabled: Boolean) {
+            if (nativeError != null) return
+            runCatching { nativeSetVerbose(enabled) }
+                .onFailure { AppLog.w(TAG, "nativeSetVerbose failed", it) }
+        }
+
         /** 查结构给主进程判「建库 / 打开 / 缺件」。 */
         override fun repoLayout(request: String): String =
             runQuery(request, ::nativeRepoLayout, "读取仓库结构失败")
@@ -373,7 +383,6 @@ object RusticServer {
             nativeError?.let { return it }
             val op = opOf(request)
             val startedAt = System.currentTimeMillis()
-            AppLog.i(TAG, "root restore 开始", op = op)
 
             /**
              * 步骤状态是这边编排的（权限 / 系统数据都不是 rustic 干的），
@@ -603,7 +612,6 @@ object RusticServer {
             nativeError?.let { return it }
             val op = opOf(request)
             val startedAt = System.currentTimeMillis()
-            AppLog.i(TAG, "root backup 开始：构建 rustic 请求", op = op)
 
             // 进度区在整笔操作开始前装上、结束后摘掉：恢复流程的步骤状态是这边
             // 用 nativeEmitProgress 写的，也要用同一个进度区

@@ -1,6 +1,7 @@
 package com.cc.libackupnext.service.gateway
 
 import com.cc.libackupnext.data.FailureReason
+import com.cc.libackupnext.util.KnownFailure
 
 /** 后端失败的统一判定：是不是断连，不持有连接、不发请求。 */
 object BackendErrors {
@@ -41,7 +42,7 @@ open class BackendFailureException(
     val detail: String? = null,
     cause: Throwable? = null,
     val reason: FailureReason? = null
-) : IllegalStateException(message, cause)
+) : IllegalStateException(message, cause), KnownFailure
 
 /**
  * 远程仓库连接中断。用类型判定而不是比文案：文案会随原因变（连不上 / 认证 / 超时）。
