@@ -60,8 +60,7 @@ internal object SsaidHandler : SystemDataHandler {
         val entry = entries[key]
         // 有条目但 value 是空的（部分 ROM 用 defaultValue 表示「还没生成」），同样算没有
         if (entry == null || entry.value.isBlank()) {
-            // 系统还没给这个应用生成条目属正常情况：定位信息只写详细日志，
-            // 且不把表里其它应用的 uid / 包名带进来
+            // 系统还没生成条目属正常：定位信息只进详细日志，不把其它应用的 uid / 包名带进来
             AppLog.d(
                 TAG,
                 "没有 uid=$key 的条目：${file.absolutePath} ${file.length()} 字节，" +

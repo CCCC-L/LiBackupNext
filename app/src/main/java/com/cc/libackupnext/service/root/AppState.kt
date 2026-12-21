@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** 本文件统一的日志 tag。 */
 private const val TAG = "AppState"
 
-/** 「找不到 MediaProvider」只告警一次：批量恢复时每次 fixup 都会走到这里。 */
+/** 找不到 MediaProvider 只告警一次：每次 fixup 都会走到这里。 */
 private val mediaProviderWarned = AtomicBoolean(false)
 
 /** 待机分组：完全允许后台行为。只有系统（电池白名单）能给，应用自己 set 会抛异常。 */
@@ -388,7 +388,7 @@ internal fun fixupTree(
 
     val result = runCatching { Shell.cmd(script).exec() }.getOrNull()
     if (result == null || !result.isSuccess) {
-        // 归属改不过去应用会读不到自己的数据，必须让用户看见；栈是固定路径，不附
+        // 归属改不过去应用会读不到自己的数据，必须让用户看见；栈无定位价值，不附
         val detail = result?.err?.joinToString(" ").orEmpty()
             .ifBlank { "退出码 ${result?.code ?: -1}" }
         AppLog.e("恢复", "修改文件归属失败：$path（$detail）")

@@ -22,14 +22,11 @@ use serde_json::{json, Value};
 
 static LOG_DIR: OnceLock<String> = OnceLock::new();
 
-/// 详细日志开关：主进程经 AIDL 推过来。
-///
-/// 关时把 rclone 的日志级别抬到 ERROR，屏蔽「Config file ".rclone.conf" not found」
-/// 这类每次启动都会打的 NOTICE；开时恢复 NOTICE。错误（Delete 失败、rc 报错）两种都保留。
+/// 详细日志开关：主进程经 AIDL 推过来。关 = rclone 日志抬到 ERROR（屏蔽
+/// `.rclone.conf not found` 这类 NOTICE），开 = NOTICE；错误两种都保留。
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 
-/// 已下发成功的日志级别：0 = 还没成功，1 = ERROR（详细日志关），2 = NOTICE（详细日志开）。
-/// 和当前 [VERBOSE] 对应的级别不一致时，[configure_timeouts] 重发一次全局配置。
+/// 已下发成功的日志级别（0 未下发 / 1 ERROR / 2 NOTICE），与 [VERBOSE] 不一致时重发。
 static APPLIED_LOG_LEVEL: AtomicU8 = AtomicU8::new(LOG_LEVEL_UNSET);
 
 const LOG_LEVEL_UNSET: u8 = 0;
@@ -488,8 +485,6 @@ const REMOTE_LOW_LEVEL_RETRIES: u32 = 0;
 ///
 /// 用 `options/set` 而非 `serve/start` 的 `_config`：后者只对那次 rc 调用生效。
 fn configure_timeouts() {
-    // 关详细日志时只留 ERROR：NOTICE 里全是「Config file ".rclone.conf" not found」
-    // 和 --checksum 回退这类固定噪音
     let (wanted, log_level) = if VERBOSE.load(Ordering::Relaxed) {
         (LOG_LEVEL_NOTICE, "NOTICE")
     } else {

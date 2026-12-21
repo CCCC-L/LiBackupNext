@@ -39,6 +39,7 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * `:root` 侧的应用管理服务：包枚举 / 图标 / 冻结 / 卸载 / 清数据 / 目录探测 / Wi-Fi。
@@ -79,11 +80,25 @@ object AppManagerServer {
                     }
                 }
             } catch (t: Throwable) {
-                AppLog.e(TAG, "pipe write failed", t)
+                // 读端提前关闭（调用方取消 / 断开）是正常收尾，只留一行不带栈的提示
+                if (isPipeClosed(t)) {
+                    AppLog.w(TAG, "pipe 读端已关闭，写线程结束")
+                } else {
+                    AppLog.e(TAG, "pipe write failed", t)
+                }
             }
         }, "PipeWriter").start()
 
         return readEnd
+    }
+
+    /** 对端先关读端（EPIPE / Broken pipe）时写入会抛 IOException，属于正常取消。 */
+    private fun isPipeClosed(t: Throwable): Boolean {
+        if (t !is IOException) return false
+        val text = t.message.orEmpty()
+        return text.contains("Broken pipe", ignoreCase = true) ||
+            text.contains("EPIPE", ignoreCase = true) ||
+            text.contains("Stream closed", ignoreCase = true)
     }
 
     private class Impl(private val mContext: Context) : IAppManagerService.Stub() {
@@ -94,6 +109,7 @@ object AppManagerServer {
         private lateinit var mPackageManagerHidden: PackageManagerHidden
         private lateinit var mPackageManagerService: IPackageManager
         private var mActivityManager: ActivityManagerHidden? = null
+        private val forceStopFallbackWarned = AtomicBoolean(false)
 
         fun initialize() {
             mSystemContext = ActivityThread.systemMain().systemContext
@@ -229,7 +245,13 @@ object AppManagerServer {
 
             // 拿不到 ActivityManager 或 binder 调用被拒，都退回命令。
             // am force-stop 成功时没有输出，只能靠退出码判成败。
-            AppLog.w(TAG, "forceStopPackageAsUser failed, fallback to am", viaBinder.exceptionOrNull())
+            if (forceStopFallbackWarned.compareAndSet(false, true)) {
+                AppLog.w(
+                    TAG,
+                    "forceStopPackageAsUser failed, fallback to am",
+                    viaBinder.exceptionOrNull()
+                )
+            }
             runShellChecked("am force-stop --user $userId $packageName", "强制停止失败")
         }
 

@@ -258,7 +258,7 @@ object AppLog {
         val toFile = level != Level.DEBUG || verbose
         writeLine(text, toFile = toFile, sync = false)
 
-        // 已归类的失败（KnownFailure）message 就是结论，栈是固定路径、没有定位价值，不写
+        // 已归类失败不附栈：message 就是结论，栈无定位价值
         val stack = throwable
             ?.takeUnless { it is KnownFailure }
             ?.stackTraceToString()
@@ -555,7 +555,7 @@ object AppLog {
         verbose = enabled
     }
 
-    /** 当前详细日志开关；主进程据此推给 :root（rustic 调优埋点、rclone 日志级别）。 */
+    /** 当前详细日志开关，主进程据此推给 :root。 */
     fun isVerbose(): Boolean = verbose
 
     /** 只清崩溃报告；主日志各进程自己轮转，删对方的文件会让它继续写已删除的 inode。 */

@@ -45,7 +45,7 @@ object RcloneClient : DirectoryBrowser {
     @Volatile
     private var timeoutsReported = false
 
-    /** 详细日志开关推给 :rclone（控制 rclone 自身日志级别），按 binder 缓存。 */
+    /** 把详细日志开关推给 :rclone（控 rclone 自身日志级别）。 */
     private val verboseSync = VerboseSync<IRcloneService>(
         binderOf = { it.asBinder() },
         push = { service, enabled -> service.setVerbose(enabled) },
@@ -185,11 +185,11 @@ object RcloneClient : DirectoryBrowser {
         val elapsed = System.currentTimeMillis() - startedAt
         if (result.isSuccess) {
             AppLog.d(TAG, "ensureServe 结束，总耗时 ${elapsed}ms，结果=成功")
+            // 配置在 :root 里设，读回来打一条日志 —— 字段名写错时 rclone 会静默忽略
+            reportTimeoutsOnce()
         } else {
             AppLog.w(TAG, "ensureServe 结束，总耗时 ${elapsed}ms，结果=失败")
         }
-        // 配置在 :root 里设，读回来打一条日志 —— 字段名写错时 rclone 会静默忽略
-        if (result.isSuccess) reportTimeoutsOnce()
         result
     }
 

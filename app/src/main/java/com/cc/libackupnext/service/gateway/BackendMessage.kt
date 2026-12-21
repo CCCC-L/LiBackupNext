@@ -93,7 +93,7 @@ object BackendMessage {
         val reasonPart = reason?.let { " reason=${it.wire}" }.orEmpty()
         // 短文本未经处理时 brief 与原文相同，不必在日志里再写一遍
         val briefPart = if (ok || brief.text == raw.trim()) "" else " brief=${brief.text}"
-        // 已归类失败的原文 rustic / rclone 各自已落自己的日志，这里只留 reason + brief
+        // 已归类失败原文各自已落日志，这里只留 reason + brief
         val rawPart = if (reason != null) "" else " 完整响应=${logText(source, raw)}"
         AppLog.logLong(
             level = if (ok) AppLog.Level.DEBUG else AppLog.Level.ERROR,

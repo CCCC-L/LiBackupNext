@@ -60,7 +60,8 @@ internal fun runSimpleNative(
             val response = raw?.let {
                 runCatching { it.parseJson<OkResponse>() }.getOrNull()
             }
-            if (code != 0 || response?.ok == false) {
+            // 软失败（ok=false）由主进程 BackendMessage.record 记，这里只记调用本身没跑通
+            if (code != 0 || response == null) {
                 AppLog.w(
                     TAG,
                     "$failText code=$code 耗时=${System.currentTimeMillis() - startedAt}ms",

@@ -10,7 +10,7 @@ import java.io.File
  * 大部分走 provider / WifiManager；SSAID 直接改 `settings_ssaid.xml`（改完要重启）。
  * 恢复是**合并**不是覆盖，同一份备份重复恢复不会翻倍。分派逻辑在 [SystemDataHandlers]。
  *
- * 异常原样抛给调用方（`RusticServer`）统一记日志，这里不重复记栈。
+ * 异常原样抛给 `RusticServer` 统一记日志，这里不重复记栈。
  */
 internal object SystemDataRestorer {
 

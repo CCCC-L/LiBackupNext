@@ -3,12 +3,7 @@ package com.cc.libackupnext.service;
 
 interface IRcloneService {
 
-  /**
-   * 详细日志开关：主进程按设置页的「详细日志」推过来。
-   *
-   * 关时把 rclone 日志级别抬到 ERROR（屏蔽「找不到 .rclone.conf」这类 NOTICE 噪音），
-   * 开时恢复 NOTICE。下次全局配置下发时生效。
-   */
+  /** 详细日志开关：关时 rclone 日志抬到 ERROR，开时恢复 NOTICE。 */
   void setVerbose(boolean enabled);
 
   /**

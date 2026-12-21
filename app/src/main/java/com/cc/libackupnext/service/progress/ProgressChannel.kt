@@ -27,19 +27,22 @@ internal class ProgressChannel private constructor(
     /** 交给 `:root` 的那块内存（AIDL 参数用）。 */
     val shared: SharedMemory get() = memory
 
+    /** 读取 / 投递失败只记第一次，避免 60ms 一轮刷屏。 */
+    @Volatile
+    private var failureLogged = false
+
+    private fun logFailureOnce(message: String, error: Throwable) {
+        if (failureLogged) return
+        failureLogged = true
+        AppLog.w(TAG, message, error)
+    }
+
     /** 一直读到协程被取消：每轮把变化的槽喂给 [onProgress]。 */
     suspend fun pump(onProgress: (BackupProgress) -> Unit) {
-        var failureLogged = false
         while (true) {
             // 单帧出错不能拖死整条通道：否则这一笔剩下的进度全都收不到
             runCatching { drain(onProgress) }
-                .onFailure {
-                    // 60ms 一轮，持续失败只记第一次，免得把日志刷满
-                    if (!failureLogged) {
-                        failureLogged = true
-                        AppLog.w(TAG, "读取进度失败（后续同类失败不再记）", it)
-                    }
-                }
+                .onFailure { logFailureOnce("读取进度失败（后续不再记）", it) }
             delay(POLL_INTERVAL_MS)
         }
     }
@@ -67,7 +70,7 @@ internal class ProgressChannel private constructor(
             val parsed = runCatching { body.json.parseJson<BackupProgress>() }.getOrNull()
                 ?: continue
             runCatching { onProgress(parsed.copy(full = true)) }
-                .onFailure { AppLog.w(TAG, "投递进度失败（跳过这一条）", it) }
+                .onFailure { logFailureOnce("投递进度失败", it) }
         }
     }
 

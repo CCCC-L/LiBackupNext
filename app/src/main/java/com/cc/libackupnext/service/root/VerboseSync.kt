@@ -6,8 +6,8 @@ import com.cc.libackupnext.util.AppLog
 /**
  * 把设置页的「详细日志」开关推给 :root 服务，同一 binder、同一取值只推一次。
  *
- * :root 进程不读 AppPrefs，开关只能由主进程显式推；root 被杀重启后 binder 换新，
- * 下次 [sync] 自动重推。推送失败不记状态，留给下次重试。
+ * :root 不读 AppPrefs，只能由主进程显式推；root 重启后 binder 换新会自动重推，
+ * 推送失败不记状态，留给下次重试。
  */
 internal class VerboseSync<S>(
     private val binderOf: (S) -> IBinder,
@@ -16,7 +16,7 @@ internal class VerboseSync<S>(
     private var binder: IBinder? = null
     private var sent = false
 
-    /** 每次拿到服务后调用；无变化时只是一次引用比较。 */
+    /** 拿到服务后调用；无变化只是一次引用比较。 */
     @Synchronized
     fun sync(service: S) {
         val enabled = AppLog.isVerbose()

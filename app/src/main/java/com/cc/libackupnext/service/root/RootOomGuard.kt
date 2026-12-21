@@ -30,7 +30,7 @@ internal object RootOomGuard {
 
         runCatching { File(PATH).writeText(LOWEST) }
             .onSuccess {
-                // 读回实际值：SELinux 有时不抛异常但也没写进去。生效不记，没落上才告警
+                // 读回实际值：SELinux 可能不抛异常也没写进去；生效不记，没落上才告警
                 val actual = runCatching { File(PATH).readText().trim() }.getOrNull()
                 if (actual != LOWEST) AppLog.w(TAG, "写 oom_score_adj 未生效（实际=$actual）")
             }

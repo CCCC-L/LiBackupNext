@@ -56,7 +56,7 @@ internal class RemoteCallHandler(
         if (isBinderDeath(t)) {
             AppLog.w(TAG, "root 服务在调用中死亡", t)
             onCredentialsStale()
-            return IllegalStateException("root 服务已退出，请重试", t)
+            return BackendFailureException("root 服务已退出，请重试", cause = t)
         }
 
         // 部分异常没有 message（NPE / 解析异常）：至少把异常类型记进原文
@@ -102,18 +102,18 @@ internal class RemoteCallHandler(
     }
 
     /**
-     * 断连收尾：日志 + 标脏凭据，下一笔会重新 `ensureServe`。
+     * 断连收尾：标脏凭据，下一笔会重新 `ensureServe`。
      *
      * 不停 serve：URL 绑着 rclone 的 fs，5xx 往往是那条会话坏了；而缓存 key 是
      * 「仓库路径 + 凭据代数」、断连不改它，重开拿回同一个 URL，白付一次冷启动。
+     *
+     * 日志由 [BackendMessage.record] 记过，这里不再重复。
      */
     private fun wrapInterrupted(
         message: String,
         detail: String?,
         cause: Throwable
     ): Throwable {
-        // 已归类的传输错误：栈是固定路径，原始错误在 RusticResponse / rustic.log 里
-        AppLog.e(TAG, "远程仓库连接中断：$message")
         onCredentialsStale()
         return RemoteInterruptedException(message, detail, cause)
     }

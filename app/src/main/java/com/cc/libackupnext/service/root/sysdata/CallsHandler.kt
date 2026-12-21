@@ -7,7 +7,6 @@ import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.json.CallsBackup
 import com.cc.libackupnext.service.json.parseJson
 import com.cc.libackupnext.service.json.toJsonText
-import com.cc.libackupnext.util.AppLog
 
 /**
  * 通话记录。
@@ -15,8 +14,6 @@ import com.cc.libackupnext.util.AppLog
  * 和短信一样，系统里「删掉」只是打标记（`deleted = 1`），provider 不会自动过滤。
  */
 internal object CallsHandler : SystemDataHandler {
-
-    private const val TAG = "CallsHandler"
 
     override val kind: SnapshotKind = SnapshotKind.CALLS
 
@@ -93,8 +90,6 @@ internal object CallsHandler : SystemDataHandler {
         // 分块 bulkInsert，单条记录不拆块
         val added = runCatching {
             ProviderAccess.bulkInsert(context, CallLog.Calls.CONTENT_URI, rows.toTypedArray())
-        }.onFailure {
-            AppLog.w(TAG, "写入失败（${rows.size} 条）", it)
         }.getOrDefault(0).coerceAtLeast(0)
 
         return RestoreResult(added = added, skipped = skipped, failed = rows.size - added)

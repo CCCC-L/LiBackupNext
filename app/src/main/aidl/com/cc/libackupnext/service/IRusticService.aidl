@@ -20,12 +20,7 @@ interface IRusticService {
    */
   void setRepo(String path, String password, String options);
 
-  /**
-   * 详细日志开关：主进程按设置页的「详细日志」推过来。
-   *
-   * 只控制 Rust 侧调优埋点（预热索引 / 读快照列表 / 恢复剖析）落不落盘；
-   * 错误、重试、断连照常记录。:root 进程不读 AppPrefs，所以由主进程显式推送。
-   */
+  /** 详细日志开关：只控制 Rust 侧调优埋点落不落盘，错误 / 重试照常记。 */
   void setVerbose(boolean enabled);
 
   /**

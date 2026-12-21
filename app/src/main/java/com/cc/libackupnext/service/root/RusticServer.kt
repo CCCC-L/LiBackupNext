@@ -151,7 +151,7 @@ object RusticServer {
     /** 告诉 Rust panic hook 往哪个目录写 rust-panic.txt（panic=abort 前留痕）。 */
     private external fun nativeSetLogDir(path: String): Int
 
-    /** 详细日志开关：只控制 Rust 侧调优埋点是否写入 rustic.log。 */
+    /** 详细日志开关：只控 Rust 侧调优埋点是否落盘。 */
     private external fun nativeSetVerbose(verbose: Boolean): Int
 
     /**
@@ -273,10 +273,9 @@ object RusticServer {
                 .onFailure { AppLog.e(TAG, "nativeSetRepo failed", it) }
         }
 
-        /** 主进程推详细日志开关；Rust 侧默认关，重启后由下次推送恢复。 */
+        /** 主进程推详细日志开关；Rust 侧默认关，重启后等下次推送恢复。 */
         override fun setVerbose(enabled: Boolean) {
-            if (nativeError != null) return
-            runCatching { nativeSetVerbose(enabled) }
+            if (nativeError == null) runCatching { nativeSetVerbose(enabled) }
                 .onFailure { AppLog.w(TAG, "nativeSetVerbose failed", it) }
         }
 
