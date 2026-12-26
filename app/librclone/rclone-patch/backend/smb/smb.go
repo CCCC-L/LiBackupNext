@@ -1,16 +1,20 @@
 // Package smb provides an interface to SMB servers
 //
 // ===================================================================================
-// 本地补丁版，来源：github.com/rclone/rclone v1.76.0 backend/smb/smb.go
+// 本地补丁版，来源：github.com/rclone/rclone v1.76.1 backend/smb/smb.go
 //
-// 只改两处（DirMove、List）：`defer f.putConnection(&cn, err)` →
-// `defer func() { f.putConnection(&cn, err) }()`。defer 的参数在注册那一刻求值，
-// 原写法把 err 钉死成 nil，putConnection 便跳过 Echo() 存活检查，把已断的会话
-// 塞回池子；而 mountShare 对同名 share 不探活，坏会话再也换不掉（列目录永久 500）。
+// 只改一处：Options 新增 connections（同时借出的 SMB 会话上限，0 = 不限），Fs 新增
+// tokens 令牌池，NewFs 里按 connections 建令牌。真正的 Get/Put 在 connpool.go 的
+// getConnection/putConnection 里。Windows 桌面版 SMB 服务端并发会话上限 20，
+// 恢复 12 线程 + 4 预取并发直接撞顶（STATUS_TOO_MANY_SESSIONS 0xC00000D0），封顶 8
+// 让多出来的请求排队等连接而不是被拒。
 //
-// 上游 master 已修，v1.76.0 是最后一个未修的发布版。由 prepareRcloneSrc 放进源码
-// 副本、配合 -modfile 编译；升级 rclone 时照新文件把这两处重打一遍。
-// 不要在这个文件里做别的改动。
+// v1.76.0 时这里还带着三处 defer 修复（DirMove / List / SetModTime）和
+// connpool.go 的 fs 错误判断，上游 v1.76.1（commit bc57af4）已经修了，升级后
+// 整段删掉。
+//
+// 由 prepareRcloneSrc 放进源码副本、配合 -modfile 编译；升级 rclone 时照新文件把
+// 这几处重打一遍。不要在这个文件里做别的改动。
 // ===================================================================================
 package smb
 
@@ -124,6 +128,17 @@ Set to 0 to keep connections indefinitely.
 `,
 			Advanced: true,
 		}, {
+			Name: "connections",
+			Help: `Maximum number of simultaneous SMB sessions, 0 for unlimited.
+
+Windows desktop SMB servers reject new sessions once the per-server limit
+is reached (STATUS_TOO_MANY_SESSIONS). Each open read holds a session
+until it is closed, so this caps how many reads can be in flight at once;
+extra requests wait for a session instead of failing.
+`,
+			Default:  0,
+			Advanced: true,
+		}, {
 			Name:     "hide_special_share",
 			Help:     "Hide special shares (e.g. print$) which users aren't supposed to access.",
 			Default:  true,
@@ -182,6 +197,7 @@ type Options struct {
 	HideSpecial     bool        `config:"hide_special_share"`
 	CaseInsensitive bool        `config:"case_insensitive"`
 	IdleTimeout     fs.Duration `config:"idle_timeout"`
+	Connections     int         `config:"connections"`
 
 	Enc encoder.MultiEncoder `config:"encoding"`
 }
@@ -193,6 +209,7 @@ type Fs struct {
 	opt      Options      // parsed config options
 	features *fs.Features // optional features
 	pacer    *fs.Pacer    // pacer for operations
+	tokens   *pacer.TokenDispenser
 
 	sessions atomic.Int32
 	poolMu   sync.Mutex
@@ -240,6 +257,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}).Fill(ctx, f)
 
 	f.pacer = fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant)))
+	if opt.Connections > 0 {
+		f.tokens = pacer.NewTokenDispenser(opt.Connections)
+	}
 	// set the pool drainer timer going
 	if opt.IdleTimeout > 0 {
 		f.drain = time.AfterFunc(time.Duration(opt.IdleTimeout), func() { _ = f.drainPool(ctx) })
@@ -772,7 +792,9 @@ func (o *Object) SetModTime(ctx context.Context, t time.Time) (err error) {
 	if err != nil {
 		return err
 	}
-	defer o.fs.putConnection(&cn, err)
+	defer func() {
+		o.fs.putConnection(&cn, err)
+	}()
 
 	err = cn.smbShare.Chtimes(reqDir, t, t)
 	if err != nil {

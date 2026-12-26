@@ -238,15 +238,13 @@ val goCmd: String = System.getenv("GO")?.takeIf { it.isNotBlank() } ?: "go"
 val librcloneSrcDir = rootProject.layout.projectDirectory.dir("app/librclone")
 
 /**
- * rclone v1.76.0 的 SMB 连接池在 DirMove / List 里写了 `defer f.putConnection(&cn, err)`，
- * defer 参数在注册时求值、err 恒为 nil，坏会话跳过 Echo 检查被塞回池子且复用不探活，
- * 表现为列目录永久 500。上游 master 已修，v1.76.0 是最新发布版。
+ * 本地补丁目录：与 rclone 源码同相对路径布局的整份文件副本。
  *
  * 不能用 `go build -overlay`（Go 禁止替换 GOMODCACHE 下的文件），所以把整个 rclone
- * 复制到 build 目录、摘掉 backend/smb/smb.go 由补丁文件顶上，再用带 `replace` 的
+ * 复制到 build 目录、摘掉补丁覆盖的同名文件由补丁目录顶上，再用带 `replace` 的
  * 替代 go.mod（`-modfile`）编译。
  */
-val rclonePatchSrc = librcloneSrcDir.file("rclone-patch/smb.go")
+val rclonePatchDir = librcloneSrcDir.dir("rclone-patch")
 
 /** Go 自己的判断最准；拿不到就按默认布局拼。 */
 val goModCache: String = runCatching {
@@ -286,13 +284,18 @@ val downloadRcloneModule = tasks.register<Exec>("downloadRcloneModule") {
 
 val prepareRcloneSrc = tasks.register<Sync>("prepareRcloneSrc") {
     group = "build"
-    description = "把 rclone $rcloneVersion 复制到 build 目录并覆盖 SMB 连接池补丁文件"
+    description = "把 rclone $rcloneVersion 复制到 build 目录并覆盖本地补丁文件"
 
     from(rcloneCacheDir) {
-        // 摘掉这份，让补丁文件成为唯一来源（不依赖同名覆盖的处理顺序）
-        exclude("backend/smb/smb.go")
+        // 摘掉这几份，让补丁目录里的文件成为唯一来源（不依赖同名覆盖的处理顺序）；
+        // 补丁目录新增文件时要同步加进这里，否则 Sync 会因同名文件冲突失败
+        exclude(
+            "backend/smb/smb.go",
+            "backend/smb/connpool.go",
+        )
     }
-    from(rclonePatchSrc) { into("backend/smb") }
+    // 补丁目录按相对路径平铺进副本根（backend/smb/smb.go → backend/smb/smb.go）
+    from(rclonePatchDir)
     into(rclonePatchedSrc)
 
     filePermissions { unix("rw-r--r--") }
@@ -300,7 +303,7 @@ val prepareRcloneSrc = tasks.register<Sync>("prepareRcloneSrc") {
 
     dependsOn(downloadRcloneModule)
     inputs.file(librcloneSrcDir.file("go.mod"))
-    inputs.file(rclonePatchSrc)
+    inputs.dir(rclonePatchDir)
     inputs.file(File(rcloneCacheDir, "go.mod"))
     outputs.dir(rclonePatchedSrc)
 }
@@ -313,7 +316,7 @@ run {
     modFile.parentFile.mkdirs()
     modFile.writeText(
         librcloneSrcDir.file("go.mod").asFile.readText() +
-            "\n// 本地补丁副本：rclone $rcloneVersion + SMB 连接池的两处 defer 修复（见 backend/smb/smb.go 头部）\n" +
+            "\n// 本地补丁副本：rclone $rcloneVersion + 本地补丁（见 app/librclone/rclone-patch/ 各文件头部）\n" +
             "replace github.com/rclone/rclone => $patchedDir\n"
     )
     // -modfile 要求配套的 go.sum 叫 <名字>.sum
@@ -366,6 +369,7 @@ val librcloneTasks = rustAbis.map { abi ->
         inputs.file(librcloneSrcDir.file("main.go"))
         inputs.file(librcloneSrcDir.file("go.mod"))
         inputs.file(librcloneSrcDir.file("go.sum"))
+        inputs.dir(rclonePatchDir)
         outputs.file(out)
         dependsOn(prepareRcloneSrc)
 
