@@ -9,11 +9,13 @@ package com.cc.libackupnext.data
  * @param path 点击后要进入的绝对目录；allowRoot 的「根目录」就是 "/"。
  * @param label 列表上显示的中文名
  * @param readOnly 卷是否以只读方式挂载，只用于副标题提示。
+ * @param custom 是否用户手动添加的自定义目录（第一屏上可长按修改 / 删除）。
  */
 data class LocalVolume(
     val path: String,
     val label: String,
-    val readOnly: Boolean = false
+    val readOnly: Boolean = false,
+    val custom: Boolean = false
 )
 
 /**

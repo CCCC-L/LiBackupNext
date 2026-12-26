@@ -2,16 +2,20 @@ package com.cc.libackupnext.ui.dialog
 
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -39,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -56,19 +61,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
 import com.cc.libackupnext.data.FolderPickerMode
+import com.cc.libackupnext.data.LocalVolume
 import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.PathSegment
 import com.cc.libackupnext.data.RemoteRepo
+import com.cc.libackupnext.data.ShareDir
 import com.cc.libackupnext.service.browse.LocalVolumes
 import com.cc.libackupnext.ui.AppTopBar
 import com.cc.libackupnext.ui.component.AppDialog
 import com.cc.libackupnext.ui.component.AppListContainer
 import com.cc.libackupnext.ui.component.AppSurfaceDialog
+import com.cc.libackupnext.ui.component.rememberDoubleClickGuard
 import com.cc.libackupnext.ui.di.LocalDirectoryBrowser
+import com.cc.libackupnext.ui.di.LocalShareDirs
 import com.cc.libackupnext.ui.theme.FadeContentTransform
 import com.cc.libackupnext.ui.theme.dialogContainer
 import com.cc.libackupnext.ui.theme.pageTransitionSpec
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * 通用文件夹选择：铺满全屏的独立 Dialog 窗口，由 MainActivity 按 launcher 显示。
@@ -90,7 +100,9 @@ private data class DirPage(val path: String, val root: List<String>, val depth: 
 private data class PickerRow(
     val name: String,
     val target: String,
-    val subtitle: String? = null
+    val subtitle: String? = null,
+    /** 是否用户手动添加的自定义目录（长按可修改 / 删除）。 */
+    val custom: Boolean = false
 )
 
 /** 每个目录自己的列表快照；旧页滑出期间靠它保持内容，不会闪成加载圈。 */
@@ -134,7 +146,7 @@ private fun BreadcrumbSeparator() {
     )
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun FolderPickerDialog(
     mode: FolderPickerMode,
@@ -144,7 +156,9 @@ fun FolderPickerDialog(
     onPick: (String) -> Unit,
     onBack: () -> Unit,
     /** 本地浏览看哪个用户的空间；非 0 时「内部存储」走 /data/media/<userId>。 */
-    userId: Int = MediaPath.PRIMARY_USER_ID
+    userId: Int = MediaPath.PRIMARY_USER_ID,
+    /** 第一屏是否列出自定义存储位置；文件夹 tab 选备份目录时传 false。 */
+    showCustomShares: Boolean = true
 ) {
     val isLocal = mode == FolderPickerMode.LOCAL
     // 非主用户：内部存储的物理落点。那个用户的 FUSE 视图只有他启动着才挂得上，
@@ -156,8 +170,12 @@ fun FolderPickerDialog(
     }
     // 目录浏览走接口：弹窗不认识 rclone 后端怎么连
     val browser = LocalDirectoryBrowser.current
+    // 第一屏的自定义目录入口（用户填的 path + label，非挂载）
+    val shareDirs = LocalShareDirs.current
     // 当前选中卷的根（路径段）；选「根目录」时是空列表
     var volumeRoot by remember { mutableStateOf(emptyList<String>()) }
+    // 第一屏探测到且真实存在的自定义目录：面包屑回查卷名要用，和卷列表同一份
+    var customVolumes by remember { mutableStateOf(emptyList<LocalVolume>()) }
     // 本地一律从卷列表开始，远程仍按 initialPath / 仓库路径进目录
     val remoteStart = initialPath.ifBlank { repo?.path?.ifBlank { "/" } ?: "/" }
     val initialParts = remember(remoteStart) {
@@ -177,6 +195,9 @@ fun FolderPickerDialog(
     var refresh by remember { mutableStateOf(0) }
     var pendingCreate by remember { mutableStateOf<String?>(null) }
     var showCreate by remember { mutableStateOf(false) }
+    var showAddShare by remember { mutableStateOf(false) }
+    // 长按自定义目录时正在修改的那条（原路径 + 原名称）
+    var editingShare by remember { mutableStateOf<ShareDir?>(null) }
     var newName by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
@@ -231,8 +252,10 @@ fun FolderPickerDialog(
      * 但用户看到的应该和主用户一样 —— 第一段是「内部存储」。
      */
     fun segmentsOf(path: String): List<PathSegment> {
-        val root = userRoot ?: return LocalVolumes.pathSegments(path, allowRoot)
-        if (!isUnder(path, root)) return LocalVolumes.pathSegments(path, allowRoot)
+        val root = userRoot
+        if (root == null || !isUnder(path, root)) {
+            return LocalVolumes.pathSegments(path, allowRoot, customVolumes)
+        }
         return buildList {
             add(PathSegment("内部存储", root))
             var current = root
@@ -288,12 +311,16 @@ fun FolderPickerDialog(
         val result: Result<List<PickerRow>> = when {
             // 本地第一屏：只向业务层要卷列表，UI 不分类、不排序、不拼路径
             isLocal && targetPath == VOLUME_PAGE -> runCatching {
-                LocalVolumes.list(allowRoot, userRoot).map { vol ->
+                // 自定义存储位置只在选仓库位置时列；文件夹 tab 选备份目录不显示
+                val extras = if (showCustomShares) shareDirs.volumes() else emptyList()
+                customVolumes = extras
+                LocalVolumes.list(allowRoot, userRoot, extras).map { vol ->
                     PickerRow(
                         name = vol.label,
                         target = vol.path,
                         // 卷列表只显示名字，不把绝对路径露出来；只读卷另加一行提示
-                        subtitle = if (vol.readOnly) "只读" else null
+                        subtitle = if (vol.readOnly) "只读" else null,
+                        custom = vol.custom
                     )
                 }
             }
@@ -379,15 +406,24 @@ fun FolderPickerDialog(
             // 搜索按钮由 AppTopBar 统一渲染，展开搜索栏时在槽位内擦除，
             // 右边缘贴着新建按钮，不会飞到屏幕右边
             customActions = {
-                // 卷列表页没有「当前目录」，不能新建文件夹
-                IconButton(
-                    onClick = {
-                        newName = ""
-                        showCreate = true
-                    },
-                    enabled = page.path != VOLUME_PAGE
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = "添加文件夹")
+                // 卷列表页：+ 添加存储位置（不列自定义位置时也不显示）；
+                // 目录页：+ 新建文件夹
+                if (page.path != VOLUME_PAGE || showCustomShares) {
+                    IconButton(
+                        onClick = {
+                            if (page.path == VOLUME_PAGE) {
+                                showAddShare = true
+                            } else {
+                                newName = ""
+                                showCreate = true
+                            }
+                        }
+                    ) {
+                        Icon(
+                            Icons.Default.Add,
+                            contentDescription = if (page.path == VOLUME_PAGE) "添加存储位置" else "添加文件夹"
+                        )
+                    }
                 }
                 IconButton(onClick = { refresh++ }) {
                     Icon(Icons.Default.Refresh, contentDescription = "刷新")
@@ -403,7 +439,7 @@ fun FolderPickerDialog(
             label = "FolderPathTransition"
         ) { path ->
             // 按本页 path 算，旧页滑出期间不会串成新路径
-            val segments = remember(path, allowRoot, isLocal, userRoot) {
+            val segments = remember(path, allowRoot, isLocal, userRoot, customVolumes) {
                 when {
                     path == VOLUME_PAGE -> emptyList()
                     isLocal -> segmentsOf(path)
@@ -561,30 +597,45 @@ fun FolderPickerDialog(
                                     bottom = 100.dp
                                 ),
                                 itemContent = { _, row, shape ->
+                                    val isCustom = targetPage.path == VOLUME_PAGE && row.custom
+                                    val onClick: () -> Unit = {
+                                        hasClicked = true
+                                        if (targetPage.path == VOLUME_PAGE) {
+                                            // 从卷列表进卷：先记下卷根，再落到卷根
+                                            // 或 initialPath（编辑已有仓库时少走几步）
+                                            val root = row.target
+                                                .trim('/')
+                                                .split('/')
+                                                .filter { it.isNotEmpty() }
+                                            val landing = if (
+                                                row.target != "/" &&
+                                                initialPath.isNotBlank() &&
+                                                isUnder(initialPath, row.target)
+                                            ) initialPath else row.target
+                                            goTo(landing, root)
+                                        } else {
+                                            // 目录页：行里的 target 就是本页推导出来的，
+                                            // 动画期间再点也不会基于最新页面多跳一级
+                                            goTo(row.target)
+                                        }
+                                    }
                                     Surface(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable {
-                                                hasClicked = true
-                                                if (targetPage.path == VOLUME_PAGE) {
-                                                    // 从卷列表进卷：先记下卷根，再落到卷根
-                                                    // 或 initialPath（编辑已有仓库时少走几步）
-                                                    val root = row.target
-                                                        .trim('/')
-                                                        .split('/')
-                                                        .filter { it.isNotEmpty() }
-                                                    val landing = if (
-                                                        row.target != "/" &&
-                                                        initialPath.isNotBlank() &&
-                                                        isUnder(initialPath, row.target)
-                                                    ) initialPath else row.target
-                                                    goTo(landing, root)
+                                            .then(
+                                                if (isCustom) {
+                                                    // 自定义目录：长按弹出修改窗口（含删除）
+                                                    Modifier.combinedClickable(
+                                                        onClick = onClick,
+                                                        onLongClick = {
+                                                            editingShare =
+                                                                ShareDir(row.target, row.name)
+                                                        }
+                                                    )
                                                 } else {
-                                                    // 目录页：行里的 target 就是本页推导出来的，
-                                                    // 动画期间再点也不会基于最新页面多跳一级
-                                                    goTo(row.target)
+                                                    Modifier.clickable(onClick = onClick)
                                                 }
-                                            },
+                                            ),
                                         shape = shape,
                                         color = MaterialTheme.colorScheme.surface
                                     ) {
@@ -675,6 +726,133 @@ fun FolderPickerDialog(
                     .fillMaxWidth()
                     .focusRequester(focusRequester)
             )
+        }
+    }
+
+    // 添加自定义目录入口：路径 + 名称（留空取最后一段目录名），确认时校验目录存在
+    if (showAddShare) {
+        ShareDirDialog(
+            title = "添加存储位置",
+            initialPath = "",
+            initialLabel = "",
+            onDismiss = { showAddShare = false },
+            onConfirm = { path, label -> shareDirs.add(path, label) },
+            onSaved = {
+                showAddShare = false
+                refresh++
+            }
+        )
+    }
+
+    // 长按自定义目录：和添加窗口同一套，左下角多一个删除按钮（双击确认）
+    editingShare?.let { editing ->
+        ShareDirDialog(
+            title = "修改存储位置",
+            initialPath = editing.path,
+            initialLabel = editing.label,
+            onDismiss = { editingShare = null },
+            onConfirm = { path, label -> shareDirs.update(editing.path, path, label) },
+            onSaved = {
+                editingShare = null
+                refresh++
+            },
+            onDelete = {
+                shareDirs.remove(editing.path)
+                editingShare = null
+                refresh++
+            }
+        )
+    }
+}
+
+/**
+ * 自定义存储位置的添加 / 修改窗口：路径 + 名称（留空取最后一段目录名）。
+ *
+ * 用 [AppSurfaceDialog] 而不是 [AppDialog]，是因为修改时要把「删除」放到最左边 ——
+ * AlertDialog 的按钮区只有右对齐的两个位置（同 NoteEditDialog / PendingRetryDialog）。
+ * 确认时校验目录存在（业务层走 root 侧列目录），失败把原因显示在窗口里。
+ *
+ * @param onConfirm 校验并保存；返回 failure 时把 message 显示在窗口里，不关窗
+ * @param onSaved 保存成功（或删除完成）后由调用方关窗并刷新
+ * @param onDelete 修改时才给：左下角出现红色删除按钮，双击确认
+ */
+@Composable
+private fun ShareDirDialog(
+    title: String,
+    initialPath: String,
+    initialLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: suspend (path: String, label: String) -> Result<*>,
+    onSaved: () -> Unit,
+    onDelete: (() -> Unit)? = null,
+) {
+    var path by remember(initialPath) { mutableStateOf(initialPath) }
+    var label by remember(initialLabel) { mutableStateOf(initialLabel) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val deleteGuard = rememberDoubleClickGuard("再点一次删除")
+    val scope = rememberCoroutineScope()
+    AppSurfaceDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = title
+    ) {
+        OutlinedTextField(
+            value = path,
+            onValueChange = { path = it; error = null },
+            label = { Text("路径") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        OutlinedTextField(
+            value = label,
+            onValueChange = { label = it; error = null },
+            label = { Text("名称（可选）") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        error?.let { message ->
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // 修改时才有的删除按钮，固定在最左边
+            if (onDelete != null) {
+                TextButton(
+                    onClick = { if (deleteGuard.consume("delete")) onDelete() },
+                    enabled = !busy
+                ) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            }
+            Spacer(modifier = Modifier.weight(1f))
+            TextButton(onClick = { if (!busy) onDismiss() }) {
+                Text("取消")
+            }
+            TextButton(
+                onClick = {
+                    scope.launch {
+                        busy = true
+                        error = null
+                        val result = onConfirm(path, label)
+                        busy = false
+                        result
+                            .onSuccess { onSaved() }
+                            .onFailure { error = it.message ?: "保存失败" }
+                    }
+                },
+                enabled = path.isNotBlank() && !busy
+            ) {
+                Text("确定")
+            }
         }
     }
 }

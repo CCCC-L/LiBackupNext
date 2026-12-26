@@ -259,7 +259,8 @@ fun AppListScreen(
         (extraDirs.map { MediaPath.forUser(it, currentUserId) } +
                 backedUpDirs.map { MediaPath.forUser(it, currentUserId) }).distinct()
     }
-    // 只探别的用户空间的路径：主用户的空间和 SD 卡普通进程同步就判准了
+    // 只探主进程判不了的路径（别的用户空间 / SD 卡 / /mnt 共享挂载）：
+    // 主用户的空间普通进程同步就判准了
     LaunchedEffect(dirCandidates, dirRefreshTick) { viewModel.probeDirs(dirCandidates) }
 
     // 行 = 备份目标和有备份的目录的并集，再去掉「不存在、也没备份」的

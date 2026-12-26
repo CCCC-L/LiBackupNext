@@ -28,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import com.cc.libackupnext.data.FolderPickerLauncher
+import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.ReleaseInfo
 import com.cc.libackupnext.service.display.screenOnDecision
 import com.cc.libackupnext.service.root.AppManagerClient
@@ -46,6 +47,7 @@ import com.cc.libackupnext.ui.di.LocalBlocklist
 import com.cc.libackupnext.ui.di.LocalProfileTransfer
 import com.cc.libackupnext.ui.di.LocalDeviceGateway
 import com.cc.libackupnext.ui.di.LocalDirectoryBrowser
+import com.cc.libackupnext.ui.di.LocalShareDirs
 import com.cc.libackupnext.ui.di.LocalOperationPlanner
 import com.cc.libackupnext.ui.di.LocalPendingBatchStore
 import com.cc.libackupnext.ui.di.LocalRepoAdmin
@@ -63,7 +65,6 @@ import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -86,6 +87,7 @@ class MainActivity : ComponentActivity() {
                 LocalOperationPlanner provides container.planner,
                 LocalDeviceGateway provides container.device,
                 LocalDirectoryBrowser provides container.browser,
+                LocalShareDirs provides container.shareDirs,
                 LocalBackupUseCase provides container.backup,
                 LocalRestoreUseCase provides container.restore,
                 LocalBackupTargets provides container.backupTargets,
@@ -225,11 +227,18 @@ private fun AppRoot(crashRecovery: Boolean) {
             return@LaunchedEffect
         }
 
-        // 仓库目录可能被删掉、或所在存储没挂载：跳过欢迎页前先确认它还在
+        // 仓库目录可能被删掉、或所在存储没挂载：跳过欢迎页前先确认它还在。
+        // 走 root 侧判断（:root 是 mount-master）：主进程的 /mnt 是受限 tmpfs，
+        // 看不到 /mnt/rannki 这类共享目录
         val path = container.repoPrefs.location
-        val exists = withContext(Dispatchers.IO) {
-            path.isNotBlank() && File(path).isDirectory
-        }
+        val exists = path.isNotBlank() && container.device
+            .existingDirs(listOf(MediaPath.physical(path)))
+            .map { it.isNotEmpty() }
+            .getOrElse {
+                // 探测失败（root 服务暂时不可用）不等于目录不存在，别把用户拦在欢迎页
+                AppLog.w("启动", "仓库目录探测失败，按存在处理：$path", it)
+                true
+            }
 
         if (exists) {
             AppLog.breadcrumb("启动", "跳过欢迎页，进入主页面")
@@ -330,6 +339,7 @@ private fun AppRoot(crashRecovery: Boolean) {
             initialPath = launcher.initialPath,
             allowRoot = launcher.allowRoot,
             userId = launcher.userId,
+            showCustomShares = launcher.showCustomShares,
             onPick = { path ->
                 launcher.onPick(path)
                 folderPickerLauncher = null

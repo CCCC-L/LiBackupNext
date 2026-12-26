@@ -6,11 +6,14 @@ import androidx.core.content.edit
 import com.cc.libackupnext.data.BackupGroup
 import com.cc.libackupnext.data.BackupTarget
 import com.cc.libackupnext.data.DefaultBackupDirs
+import com.cc.libackupnext.data.DefaultShareDirs
 import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.RemoteRepo
 import com.cc.libackupnext.data.SavedRepo
+import com.cc.libackupnext.data.ShareDir
 import com.cc.libackupnext.data.json.RemoteRepoDto
 import com.cc.libackupnext.data.json.SavedRepoDto
+import com.cc.libackupnext.data.json.ShareDirDto
 import com.cc.libackupnext.data.json.toDto
 import com.cc.libackupnext.data.json.toModel
 import com.cc.libackupnext.service.json.parseJson
@@ -59,6 +62,7 @@ private object Keys {
     const val APP_TAGS = "app_tags"
     const val KINDS_MEMORY_PREFIX = "kinds_"
     const val EXTRA_DIRS = "extra_dirs"
+    const val SHARE_DIRS = "share_dirs"
     const val CHECK_UPDATE_ON_LAUNCH = "check_update_on_launch"
     const val COLOR_SEED = "color_seed"
     const val COLOR_STYLE = "color_style"
@@ -432,6 +436,25 @@ internal class SharedKindsMemoryPrefs(context: Context) : KindsMemoryPrefs {
 
     private fun key(target: BackupTarget, userId: Int) =
         "${Keys.KINDS_MEMORY_PREFIX}${target.name}_$userId"
+}
+
+internal class SharedShareDirPrefs(context: Context) : ShareDirPrefs {
+
+    private val prefs = PrefsFile.of(context)
+
+    override var dirs: List<ShareDir>
+        get() {
+            // 还没写过这个 key 才用默认清单；写过（哪怕空数组）就按存的来
+            val raw = prefs.getString(Keys.SHARE_DIRS, null) ?: return DefaultShareDirs
+            return runCatching {
+                raw.parseJson<List<ShareDirDto>>()
+                    .map { it.toModel() }
+                    .filter { it.path.isNotBlank() }
+            }.getOrDefault(DefaultShareDirs)
+        }
+        set(value) = prefs.edit {
+            putString(Keys.SHARE_DIRS, value.map { it.toDto() }.toJsonText())
+        }
 }
 
 internal class SharedPendingBatchStore(context: Context) : PendingBatchStore {

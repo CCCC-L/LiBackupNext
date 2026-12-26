@@ -44,9 +44,13 @@ object LocalVolumes {
      * @param internalRoot 覆盖「内部存储」的落点。看别的用户的空间时传
      *   `/data/media/<userId>`：那个用户的 FUSE 视图（`/storage/emulated/<id>`）
      *   只有他启动着才挂得上，物理路径才总是读得到。
+     * @param extraShares 手动添加的自定义目录（已按存在性过滤），和共享挂载一起按路径排序。
      */
-    suspend fun list(allowRoot: Boolean, internalRoot: String? = null): List<LocalVolume> =
-        withContext(Dispatchers.IO) { read(allowRoot, true, internalRoot) }
+    suspend fun list(
+        allowRoot: Boolean,
+        internalRoot: String? = null,
+        extraShares: List<LocalVolume> = emptyList()
+    ): List<LocalVolume> = withContext(Dispatchers.IO) { read(allowRoot, true, internalRoot, extraShares) }
 
     /** 系统卷枚举：只认已挂载、能拿到挂载点的卷，别把其它用户的模拟卷列出来。 */
     private fun systemVolumes(): List<Pair<LocalVolume, VolumeKind>> = runCatching {
@@ -129,15 +133,19 @@ object LocalVolumes {
             if (!canonical.startsWith(SHARE_PREFIX)) return@mapNotNull null
             // 读不到内容（权限 / 系统内部挂载）才跳过；空数组说明目录可浏览
             if (runCatching { dir.listFiles() }.getOrNull() == null) return@mapNotNull null
-            val name = File(canonical).name
-            val duplicated = knownPaths.any { known ->
-                canonical == known || canonical.startsWith("$known/") ||
-                        File(known).name.equals(name, ignoreCase = true)
-            }
-            if (duplicated) return@mapNotNull null
-            LocalVolume(canonical, name)
+            if (isDuplicatedShare(canonical, knownPaths)) return@mapNotNull null
+            LocalVolume(canonical, File(canonical).name)
         }.distinctBy { it.path }
     }.getOrDefault(emptyList())
+
+    /** 共享入口排重：同一路径、已有卷的子路径、或与已有卷同名（大小写不敏感）。 */
+    private fun isDuplicatedShare(path: String, knownPaths: List<String>): Boolean {
+        val name = File(path).name
+        return knownPaths.any { known ->
+            path == known || path.startsWith("$known/") ||
+                    File(known).name.equals(name, ignoreCase = true)
+        }
+    }
 
     /**
      * 组装第一屏 / 路径别名用的卷表。
@@ -148,7 +156,8 @@ object LocalVolumes {
     internal fun read(
         allowRoot: Boolean,
         includeShares: Boolean,
-        internalRoot: String? = null
+        internalRoot: String? = null,
+        extraShares: List<LocalVolume> = emptyList()
     ): List<LocalVolume> {
         val system = systemVolumes()
             .distinctBy { it.first.path }
@@ -166,9 +175,16 @@ object LocalVolumes {
             volumes.add(1, LocalVolume("/", "根目录"))
         }
         if (includeShares) {
-            discoverShares(volumes.map { it.path })
-                .sortedBy { it.path }
-                .forEach { volumes.add(it) }
+            val shares = discoverShares(volumes.map { it.path }).toMutableList()
+            // 自定义目录不是挂载，不参与 discoverShares；只和已有卷 / 共享挂载 / 彼此按路径排重
+            val known = (volumes.map { it.path } + shares.map { it.path }).toMutableSet()
+            extraShares.forEach { extra ->
+                val path = extra.path.trimEnd('/')
+                if (path.isNotEmpty() && known.add(path)) {
+                    shares.add(extra.copy(path = path))
+                }
+            }
+            shares.sortedBy { it.path }.forEach { volumes.add(it) }
         }
         // 换落点放在最后：前面所有判断（去重、共享挂载排重）都按真实挂载点算。
         return if (internalRoot == null) {
@@ -185,9 +201,13 @@ object LocalVolumes {
      * 只显示卷内相对层级；allowRoot=true 显示完整绝对路径，但某一段正好是卷根时
      * 也换成该卷名。点第一段（卷名）回到该卷根目录，回卷列表页走「..」。
      */
-    fun pathSegments(path: String, allowRoot: Boolean): List<PathSegment> {
+    fun pathSegments(
+        path: String,
+        allowRoot: Boolean,
+        extraShares: List<LocalVolume> = emptyList()
+    ): List<PathSegment> {
         val parts = path.trim('/').split('/').filter { it.isNotEmpty() }
-        val volumes = read(false, true).filter { it.path != "/" }
+        val volumes = read(false, true, extraShares = extraShares).filter { it.path != "/" }
         val matched = if (allowRoot) null else {
             volumes
                 .filter { path == it.path || path.startsWith("${it.path.trimEnd('/')}/") }

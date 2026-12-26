@@ -14,10 +14,14 @@ import com.cc.libackupnext.data.prefs.SharedBlocklistPrefs
 import com.cc.libackupnext.data.prefs.SharedKindsMemoryPrefs
 import com.cc.libackupnext.data.prefs.SharedPendingBatchStore
 import com.cc.libackupnext.data.prefs.SharedRepoPrefs
+import com.cc.libackupnext.data.prefs.SharedShareDirPrefs
 import com.cc.libackupnext.data.prefs.SharedViewPrefs
+import com.cc.libackupnext.data.prefs.ShareDirPrefs
 import com.cc.libackupnext.data.prefs.ViewPrefs
 import com.cc.libackupnext.service.blocklist.Blocklist
 import com.cc.libackupnext.service.blocklist.PrefsBlocklist
+import com.cc.libackupnext.service.browse.DefaultLocalShareDirs
+import com.cc.libackupnext.service.browse.LocalShareDirs
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.DirectoryBrowser
 import com.cc.libackupnext.service.gateway.RepoAdmin
@@ -155,4 +159,10 @@ class AppContainer(private val app: Application) {
 
     /** 目录浏览（本地 / 远程），给仓库配置的文件夹选择器用。 */
     val browser: DirectoryBrowser by lazy { RcloneClient }
+
+    /** 文件夹选择器里用户手动添加的目录入口（path + label）。 */
+    private val shareDirPrefs: ShareDirPrefs by lazy { SharedShareDirPrefs(app) }
+
+    /** 自定义存储位置的读写与增删改校验；校验走 [browser]（root 侧列目录）。 */
+    val shareDirs: LocalShareDirs by lazy { DefaultLocalShareDirs(shareDirPrefs, browser) }
 }

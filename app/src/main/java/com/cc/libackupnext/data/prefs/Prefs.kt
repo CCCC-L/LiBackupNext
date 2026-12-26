@@ -4,6 +4,7 @@ import com.cc.libackupnext.data.BackupGroup
 import com.cc.libackupnext.data.BackupTarget
 import com.cc.libackupnext.data.RemoteRepo
 import com.cc.libackupnext.data.SavedRepo
+import com.cc.libackupnext.data.ShareDir
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -120,6 +121,15 @@ interface ViewPrefs {
 
     /** 打开后 DEBUG 级日志也写进文件。 */
     var verboseLog: Boolean
+}
+
+/**
+ * 文件夹选择器第一屏里用户手动添加的存储位置入口（path + label）。
+ */
+interface ShareDirPrefs {
+
+    /** 已保存的自定义目录，按添加顺序；没写过 key 时是默认清单。 */
+    var dirs: List<ShareDir>
 }
 
 /**

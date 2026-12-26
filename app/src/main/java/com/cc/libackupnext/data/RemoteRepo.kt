@@ -78,6 +78,7 @@ enum class FolderPickerMode { LOCAL, REMOTE }
  * [userId] 本地浏览看哪个用户的空间：非 0 时「内部存储」的落点是 `/data/media/<userId>`
  *   （该用户没启动时 FUSE 视图不存在，只有物理路径读得到），选中的路径会翻译回
  *   `/storage/emulated/<userId>/…` 交给上层。
+ * [showCustomShares] 第一屏是否列出自定义存储位置。
  *
  * 弹窗不管是因为选中还是返回而关闭，都会调 [onClose]，让底层弹窗能恢复显示；
  * [onPick] 只在使用「选择此文件夹」时调用，用来回填路径。
@@ -88,6 +89,7 @@ data class FolderPickerLauncher(
     val initialPath: String = "",
     val allowRoot: Boolean = false,
     val userId: Int = MediaPath.PRIMARY_USER_ID,
+    val showCustomShares: Boolean = true,
     val onPick: (String) -> Unit,
     val onClose: () -> Unit = {}
 )

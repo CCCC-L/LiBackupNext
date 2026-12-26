@@ -56,6 +56,8 @@ fun FileListScreen(
             FolderPickerLauncher(
                 mode = FolderPickerMode.LOCAL,
                 userId = currentUserId,
+                // 文件夹 tab 选备份目录不列自定义存储位置（要备份的目录都在系统卷里）
+                showCustomShares = false,
                 onPick = { path ->
                     val row = dirs.firstOrNull { it.packageName == path }
                     // 只剩备份的行（已移除备份目标）再选一次 = 重新加回目标

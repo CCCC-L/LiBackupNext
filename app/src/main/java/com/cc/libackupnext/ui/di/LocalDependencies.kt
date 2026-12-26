@@ -6,6 +6,7 @@ import com.cc.libackupnext.data.prefs.PendingBatchStore
 import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.data.prefs.ViewPrefs
 import com.cc.libackupnext.service.blocklist.Blocklist
+import com.cc.libackupnext.service.browse.LocalShareDirs
 import com.cc.libackupnext.service.tags.AppTags
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.DirectoryBrowser
@@ -54,6 +55,11 @@ val LocalDeviceGateway = staticCompositionLocalOf<DeviceGateway> {
 
 val LocalDirectoryBrowser = staticCompositionLocalOf<DirectoryBrowser> {
     error("DirectoryBrowser 未提供：请确认 AppRoot 里有 CompositionLocalProvider")
+}
+
+/** 文件夹选择器第一屏的自定义存储位置入口（读写 + 增删改校验）。 */
+val LocalShareDirs = staticCompositionLocalOf<LocalShareDirs> {
+    error("LocalShareDirs 未提供：请确认 AppRoot 里有 CompositionLocalProvider")
 }
 
 /**

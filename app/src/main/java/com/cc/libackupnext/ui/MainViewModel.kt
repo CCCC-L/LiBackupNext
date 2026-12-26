@@ -275,45 +275,48 @@ class MainViewModel(
     // ==================== 目录存在性 ====================
 
     /**
-     * 别的用户空间里的目录存在性：物理路径 -> 是否存在。
+     * 主进程判不了的存在性：物理路径 -> 是否存在。
      *
-     * 主进程只看得见自己用户的空间，别的用户的目录只能由 root 判
-     * （[DeviceGateway.existingDirs]）。表里没有 = 还没探到，[dirExists] 按「存在」处理 ——
-     * 灰是「确认没了」的强信号，不能因为一次没探到就把整页行刷成灰的。
+     * 主进程只看得见自己用户空间的 FUSE 视图（`/storage/emulated/0/…`）；别的用户的空间、
+     * SD 卡、`/mnt` 共享挂载（app 命名空间里 `/mnt` 是受限 tmpfs，看不到 `/mnt/rannki`
+     * 这类目录）都只能由 root 判（[DeviceGateway.existingDirs] → `:root`，mount-master）。
+     * 表里没有 = 还没探到，[dirExists] 按「存在」处理 —— 灰是「确认没了」的强信号，
+     * 不能因为一次没探到就把整页行刷成灰的。
      */
     private val _dirExistsMap = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     val dirExistsMap: StateFlow<Map<String, Boolean>> = _dirExistsMap.asStateFlow()
 
     /**
-     * 这个目录现在还在不在。传可见路径（`/storage/emulated/<n>/…`）或 SD 卡路径。
+     * 这个目录现在还在不在。传可见路径（`/storage/emulated/<n>/…`）或 SD 卡 / `/mnt` 路径。
      *
-     * 自己用户的空间和 SD 卡普通进程同步就能判准，不用等 IPC；别的用户才查缓存。
+     * 只有主用户的空间普通进程同步就能判准；其余（别的用户、SD 卡、`/mnt` 共享挂载）
+     * 都查 root 探出来的缓存。
      */
     fun dirExists(path: String): Boolean {
         val owner = MediaPath.userOf(path)
-        if (owner == null || owner == MediaPath.PRIMARY_USER_ID) return File(path).isDirectory
+        if (owner == MediaPath.PRIMARY_USER_ID) return File(path).isDirectory
         return _dirExistsMap.value[MediaPath.physical(path)] ?: true
     }
 
     /**
      * 探一批目录（传可见路径）。
      *
-     * 只问别的用户空间的路径，同一个路径重复调用无副作用 —— 界面按「候选路径集合」
-     * 触发即可，不用自己记探过哪些。
+     * 只问主进程判不了的路径（不归属主用户的全部交给 root），同一个路径重复调用无副作用 ——
+     * 界面按「候选路径集合」触发即可，不用自己记探过哪些。
      */
     fun probeDirs(paths: Collection<String>) {
-        val foreign = paths
+        val targets = paths
             .map { MediaPath.physical(it) }
-            .filter { path -> MediaPath.userOf(path)?.let { it != MediaPath.PRIMARY_USER_ID } == true }
+            .filter { path -> MediaPath.userOf(path) != MediaPath.PRIMARY_USER_ID }
             .distinct()
-        if (foreign.isEmpty()) return
+        if (targets.isEmpty()) return
 
         viewModelScope.launch {
-            device.existingDirs(foreign)
+            device.existingDirs(targets)
                 .onSuccess { existing ->
                     // 合并而不是整体替换：详情页和列表页可能各探一批，谁也覆盖不了谁
                     _dirExistsMap.update { current ->
-                        current + foreign.associateWith { it in existing }
+                        current + targets.associateWith { it in existing }
                     }
                 }
                 .onFailure { AppLog.w(TAG, "探测目录存在性失败", it) }
