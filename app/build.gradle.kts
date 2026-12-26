@@ -292,6 +292,7 @@ val prepareRcloneSrc = tasks.register<Sync>("prepareRcloneSrc") {
         exclude(
             "backend/smb/smb.go",
             "backend/smb/connpool.go",
+            "lib/http/serve/serve.go",
         )
     }
     // 补丁目录按相对路径平铺进副本根（backend/smb/smb.go → backend/smb/smb.go）
