@@ -3,17 +3,24 @@
 // ===================================================================================
 // 本地补丁版，来源：github.com/rclone/rclone v1.76.1 lib/http/serve/serve.go
 //
-// 只改一处：下载拷贝从 io.Copy 换成 1 MiB 缓冲的手写循环。io.Copy 默认 32 KiB，且
-// Account.WriteTo / http.response.ReadFrom 会各自抢回内部小缓冲；SMB 单连接
-// 吞吐受 缓冲/RTT 限制，32 KiB 单连接只有约 3 MB/s，1 MiB 才能跑满。
+// 改两处：
+//  1. o.Open 失败只在对象确实不存在（fs.ErrorObjectNotFound / os.ErrNotExist）时
+//     回 404，其余错误回 500。原版一律 404，连接被拒 / 会话上限这类后端错误被
+//     rustic_backend 当成 4xx 不重试，直接判 NotFound 整单失败；回 500 会走
+//     retry_notify 重试，重试仍失败才按后端错误上报。
+//  2. 下载拷贝从 io.Copy 换成 1 MiB 缓冲的手写循环。io.Copy 默认 32 KiB，且
+//     Account.WriteTo / http.response.ReadFrom 会各自抢回内部小缓冲；SMB 单连接
+//     吞吐受 缓冲/RTT 限制，32 KiB 单连接只有约 3 MB/s，1 MiB 才能跑满。
 //
 // ===================================================================================
 package serve
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path"
 	"strconv"
 	"sync"
@@ -128,8 +135,15 @@ func Object(w http.ResponseWriter, r *http.Request, o fs.Object) {
 
 	file, err := o.Open(r.Context(), options...)
 	if err != nil {
-		fs.Debugf(o, "Get request open error: %v", err)
-		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+		if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, os.ErrNotExist) {
+			fs.Debugf(o, "Get request open error: %v", err)
+			http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+			return
+		}
+		// 后端错误（建连被拒、会话上限、读失败……）不能伪装成 404：
+		// 客户端把 4xx 当永久失败不重试，5xx 才会退避重试。
+		fs.Errorf(o, "Get request open error: %v", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
 	tr := accounting.Stats(r.Context()).NewTransfer(o, nil)
