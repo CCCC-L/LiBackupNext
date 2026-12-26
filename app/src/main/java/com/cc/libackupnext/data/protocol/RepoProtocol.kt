@@ -69,6 +69,10 @@ const val FIELD_HOST = "host"
 const val FIELD_UPLOAD_PARALLEL = "upload_parallel"
 const val DEFAULT_UPLOAD_PARALLEL = 4
 
+/** 远程协议同时借出的连接上限与空闲回收时间：封顶 8 条，空闲连接 10s 后回收。 */
+const val REMOTE_CONNECTIONS = 8
+const val REMOTE_IDLE_TIMEOUT = "10s"
+
 /** 滑块档位：1（串行）/ 2 / 4 / 6 / 8。 */
 val UPLOAD_PARALLEL_STEPS = listOf(1, 2, 4, 6, 8)
 
@@ -176,3 +180,8 @@ internal fun withPath(base: String, repo: RemoteRepo): String {
 
 /** 地址里剥掉用户可能顺手输入的 scheme，再补当前协议自己的 scheme。 */
 internal fun stripScheme(value: String): String = value.trim().trimEnd('/').substringAfter("://")
+
+internal fun MutableMap<String, String>.limitConnections(key: String) {
+    put(key, REMOTE_CONNECTIONS.toString())
+    put("idle_timeout", REMOTE_IDLE_TIMEOUT)
+}

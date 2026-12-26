@@ -60,6 +60,7 @@ object FtpProtocol : RepoProtocol {
         return buildMap {
             put("host", host)
             put("port", port)
+            limitConnections("concurrency")
             put("user", repo[USER].ifBlank { "anonymous" })
             put("pass", repo[PASS])
             when (tls) {

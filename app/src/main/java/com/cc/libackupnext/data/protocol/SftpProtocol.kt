@@ -49,6 +49,8 @@ object SftpProtocol : RepoProtocol {
             put("host", host)
             put("port", port)
             put("user", repo[USER])
+            // 封顶 8 条足够跑满，多出来的请求排队等连接。
+            limitConnections("connections")
             if (publicKey) {
                 put("key_pem", singleLinePem(repo[PRIVATE_KEY]))
             } else {

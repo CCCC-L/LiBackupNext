@@ -40,6 +40,9 @@ object SmbProtocol : RepoProtocol {
         return buildMap {
             put("host", host)
             put("port", port)
+            // 封顶 8 条（需本地 smb 补丁支持 connections），多出来的请求排队等连接而不是被拒
+            // （STATUS_TOO_MANY_SESSIONS 0xC00000D0）。
+            limitConnections("connections")
             when (effectiveAuth(repo)?.key) {
                 AUTH_PASSWORD -> {
                     put("user", repo[USER])
