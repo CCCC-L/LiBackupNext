@@ -8,6 +8,8 @@
     <item name="android:windowActionBar">false</item>
     <item name="android:windowNoTitle">true</item>
     <item name="android:windowBackground">@color/window_background</item>
+    <!-- 启动画面底色与启动窗口 / Compose 兜底底色保持一致，避免启动时底色跳变 -->
+    <item name="android:windowSplashScreenBackground">@color/window_background</item>
     <item name="android:statusBarColor">@android:color/transparent</item>
     <item name="android:navigationBarColor">@android:color/transparent</item>
   </style>

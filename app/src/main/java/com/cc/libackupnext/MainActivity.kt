@@ -64,7 +64,6 @@ import com.cc.libackupnext.util.AppLog
 import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -72,7 +71,6 @@ class MainActivity : ComponentActivity() {
         Shell.enableVerboseLogging = BuildConfig.DEBUG
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-
 
         // 崩溃续命后重建的 Activity 带这个标记：跳过引导页，直接落到设置 tab
         val crashRecovery = intent?.getBooleanExtra(AppLog.EXTRA_CRASH_RECOVERY, false) == true
@@ -169,11 +167,13 @@ private fun AppRoot(crashRecovery: Boolean) {
     }
 
     var hasRoot by remember { mutableStateOf(false) }
-    var isChecking by remember { mutableStateOf(true) }
     var isRequesting by remember { mutableStateOf(false) }
     var isInitializing by remember { mutableStateOf(false) }
-    // 崩溃恢复时直接进主页面，保证设置页（导出日志）立刻可达
-    var hasEnteredApp by rememberSaveable { mutableStateOf(crashRecovery) }
+    // 崩溃恢复、或本地已有仓库配置：首帧直接进主页面，引导页不参与组合也就不会闪。
+    // 目录是否还在放后台异步核，不在上面白等 Root 握手和 :root 绑定。
+    var hasEnteredApp by rememberSaveable {
+        mutableStateOf(crashRecovery || container.repoPrefs.hasRepository())
+    }
     var initError by remember { mutableStateOf<String?>(null) }
 
     // 文件夹选择弹窗由 Activity 顶层持有：底层表单状态不会因为开关弹窗被 dispose 掉
@@ -192,9 +192,7 @@ private fun AppRoot(crashRecovery: Boolean) {
     }
 
     val acquireRoot: suspend () -> Boolean = {
-        val granted = withContext(Dispatchers.IO) {
-            RootManager.isGranted() || RootManager.request()
-        }
+        val granted = RootManager.ensureGranted()
         AppLog.breadcrumb("启动", "root 授权结果=$granted")
         if (granted) {
             hasRoot = true
@@ -210,43 +208,35 @@ private fun AppRoot(crashRecovery: Boolean) {
         granted
     }
 
+    // 后台自动申请 Root：和主页面的应用列表加载并行跑，不挡首帧
     LaunchedEffect(Unit) {
-        acquireRoot()
-        isChecking = false
+        isRequesting = true
+        try {
+            acquireRoot()
+        } finally {
+            isRequesting = false
+        }
     }
 
-    // 已有 Root 且仓库已就绪 → 直接进主页面，否则停在引导页
-    LaunchedEffect(hasRoot, isChecking) {
-        if (isChecking || !hasRoot) return@LaunchedEffect
-        if (!isRepoReady || !container.repoPrefs.hasRepository()) return@LaunchedEffect
+    // 本地仓库目录自检放后台：走 root 侧判断（:root 是 mount-master，主进程 /mnt 是受限 tmpfs），
+    // 和列表加载共用同一次 :root 绑定。只有「确认目录不存在」才退回引导页，探测失败不拦人。
+    LaunchedEffect(Unit) {
+        if (crashRecovery) return@LaunchedEffect
+        if (!container.repoPrefs.hasRepository() || container.repoPrefs.isRemote) return@LaunchedEffect
 
-        // 远程仓库没有本地目录可查，交给后续连接验证；本地才做目录自检
-        if (container.repoPrefs.isRemote) {
-            AppLog.breadcrumb("启动", "远程仓库，跳过欢迎页，进入主页面")
-            hasEnteredApp = true
-            return@LaunchedEffect
-        }
-
-        // 仓库目录可能被删掉、或所在存储没挂载：跳过欢迎页前先确认它还在。
-        // 走 root 侧判断（:root 是 mount-master）：主进程的 /mnt 是受限 tmpfs，
-        // 看不到 /mnt/rannki 这类共享目录
         val path = container.repoPrefs.location
         val exists = path.isNotBlank() && container.device
             .existingDirs(listOf(MediaPath.physical(path)))
             .map { it.isNotEmpty() }
             .getOrElse {
-                // 探测失败（root 服务暂时不可用）不等于目录不存在，别把用户拦在欢迎页
                 AppLog.w("启动", "仓库目录探测失败，按存在处理：$path", it)
                 true
             }
 
-        if (exists) {
-            AppLog.breadcrumb("启动", "跳过欢迎页，进入主页面")
-            hasEnteredApp = true
-        } else {
-            // 目录不在了就停在欢迎页，要求重新选择 / 初始化
-            AppLog.breadcrumb("启动", "仓库目录不存在，停在欢迎页：$path")
+        if (!exists) {
+            AppLog.breadcrumb("启动", "仓库目录不存在，退回欢迎页：$path")
             isRepoReady = false
+            hasEnteredApp = false
             AppLog.toastOnMain("仓库目录不存在：$path", longToast = true)
         }
     }
@@ -257,8 +247,6 @@ private fun AppRoot(crashRecovery: Boolean) {
             .keepScreenOnWhen(shouldKeepScreenOn)
     ) {
         when {
-            isChecking -> Box(modifier = Modifier.fillMaxSize())
-
             hasEnteredApp -> AppListScreen(
                 initialTab = if (crashRecovery) HomeTab.SETTINGS else HomeTab.APPS,
                 onOpenFolderPicker = openFolderPicker

@@ -1,11 +1,19 @@
 package com.cc.libackupnext
 
 import android.app.Application
+import android.content.res.Configuration
+import android.os.Process
 import com.cc.libackupnext.service.di.AppContainer
 import com.cc.libackupnext.service.display.DefaultScreenOnSetting
+import com.cc.libackupnext.service.root.AppManagerClient
 import com.cc.libackupnext.service.root.RootManager
 import com.cc.libackupnext.ui.theme.ThemeSettings
+import com.cc.libackupnext.ui.theme.prewarmAppColorScheme
 import com.cc.libackupnext.util.AppLog
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class App: Application() {
 
@@ -38,6 +46,19 @@ class App: Application() {
         // 主题状态是应用级单例，依赖在这里注入一次（:root 进程不实例化 Application，不会走到）
         ThemeSettings.install(container.viewPrefs)
         DefaultScreenOnSetting.install(container.backupPrefs)
+
+        // 启动预热：进程一起来就在后台并行跑色板、Root 授权和 :root 绑定，
+        // 不等首帧组合完再由 LaunchedEffect 发起（:root 进程不会实例化 Application）。
+        if (Process.myUid() != 0) {
+            val darkTheme = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                    Configuration.UI_MODE_NIGHT_YES
+            prewarmAppColorScheme(this, darkTheme)
+
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                launch { runCatching { RootManager.ensureGranted() } }
+                launch { AppManagerClient.warmUp() }
+            }
+        }
     }
 
 }

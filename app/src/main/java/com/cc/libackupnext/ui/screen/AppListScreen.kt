@@ -17,6 +17,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LoadingIndicatorDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -38,6 +39,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -840,12 +842,28 @@ private enum class AppRoute(val depth: Int) {
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun LoadingState(modifier: Modifier = Modifier) {
+    // ContainedLoadingIndicator 首次创建要在主线程算 7 个 Morph 形状插值（约 200ms）。
+    // 先留好 48dp 等高占位把首帧画出去撤掉启动画面，首帧结束后的下一帧再组合指示器，文字位置不动。
+    var showIndicator by remember { mutableStateOf(false) }
+    val view = LocalView.current
+    LaunchedEffect(Unit) {
+        // 不用 withFrameNanos（它在同一帧动画回调阶段就恢复，仍会赶在首帧绘制前组合），
+        // view.post 排在当前 traversal 绘制消息之后执行，保证首帧画完才创建指示器。
+        view.post { showIndicator = true }
+    }
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            ContainedLoadingIndicator()
+            Box(
+                modifier = Modifier.height(LoadingIndicatorDefaults.ContainerHeight),
+                contentAlignment = Alignment.Center
+            ) {
+                if (showIndicator) {
+                    ContainedLoadingIndicator()
+                }
+            }
             Spacer(modifier = Modifier.height(16.dp))
             Text(
                 text = "正在读取应用列表…",

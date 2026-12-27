@@ -107,7 +107,7 @@ android {
             useLegacyPackaging = true
         }
         dex {
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
     }
 }

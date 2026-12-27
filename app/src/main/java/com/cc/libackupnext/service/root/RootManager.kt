@@ -2,10 +2,17 @@ package com.cc.libackupnext.service.root
 
 import com.cc.libackupnext.util.AppLog
 import com.topjohnwu.superuser.Shell
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 object RootManager {
 
     private const val TAG = "RootManager"
+
+    /** 并发授权串行化：后到者进入临界区后 isGranted() 走 libsu 内存缓存命中，不再起 su。 */
+    private val grantMutex = Mutex()
 
     // ==================== 授权相关 ====================
 
@@ -34,6 +41,11 @@ object RootManager {
                     .setTimeout(30)
             )
         }.onFailure { AppLog.w(TAG, "mount-master builder install failed", it) }
+    }
+
+    /** 启动预热与界面共用的 Root 申请入口：并发调用共用一次 su 授权，线程安全。 */
+    suspend fun ensureGranted(): Boolean = grantMutex.withLock {
+        withContext(Dispatchers.IO) { isGranted() || request() }
     }
 
     /**

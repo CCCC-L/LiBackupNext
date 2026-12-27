@@ -1,6 +1,9 @@
 package com.cc.libackupnext.ui.theme
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.ShapeDefaults
@@ -9,7 +12,10 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.colorResource
+import com.cc.libackupnext.R
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 private val ExpressiveShapes = Shapes(
@@ -42,8 +48,8 @@ fun AppManagerTheme(
         if (seedKey == "system") systemPaletteColors(context, darkTheme) else null
     }
 
-    val colorScheme = if (useSystemScheme) {
-        if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    val generatedScheme = if (useSystemScheme) {
+        null
     } else {
         rememberAppColorScheme(
             darkTheme = darkTheme,
@@ -53,6 +59,20 @@ fun AppManagerTheme(
             systemPalette = systemPalette,
         )
     }
+
+    // 仅首次未命中磁盘缓存时色板还在后台计算：先铺与启动窗口同色的纯色底让首帧先出来。
+    // 换主题时 rememberAppColorScheme 保留上一份色板，不会走到这里闪底。
+    if (!useSystemScheme && generatedScheme == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(colorResource(R.color.window_background))
+        )
+        return
+    }
+
+    val colorScheme = generatedScheme
+        ?: if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
 
     // 组件全部直接读 MaterialTheme.colorScheme；语义别名见 ColorRoles.kt
     // Expressive 主题入口：默认启用 MotionScheme.expressive()，后续换 Expressive 组件时不用再动主题。

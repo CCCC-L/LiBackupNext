@@ -94,9 +94,13 @@ fun TargetListScreen(
                         isRefreshing = isRefreshing,
                         modifier = Modifier.align(Alignment.TopCenter)
                     ) {
-                        ContainedLoadingIndicator(
-                            modifier = Modifier.align(Alignment.Center)
-                        )
+                        // IndicatorBox 空闲时也组合内容（仅靠位移藏到屏外）；而 Expressive 指示器
+                        // 首次组合要算 7 个 Morph 插值并常驻两个无限动画，多页预组合会成倍拖慢主线程。
+                        if (isRefreshing || pullState.distanceFraction > 0f) {
+                            ContainedLoadingIndicator(
+                                modifier = Modifier.align(Alignment.Center)
+                            )
+                        }
                     }
                 }
             ) {
