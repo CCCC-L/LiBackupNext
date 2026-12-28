@@ -18,10 +18,15 @@ import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.RepoReader
 import com.cc.libackupnext.service.gateway.DeletionResult
 import com.cc.libackupnext.service.gateway.RepoWriter
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -84,13 +89,20 @@ class BackupUseCaseTest {
     private class FakeDevice : DeviceGateway {
         var paused = false
         var resumed = false
+        var pauseResult: Boolean = true
+        var pauseError: Throwable? = null
+        var resumeError: Throwable? = null
+        var onPause: (() -> Unit)? = null
 
         override suspend fun pause(packageName: String, userId: Int): Boolean {
+            onPause?.invoke()
+            pauseError?.let { throw it }
             paused = true
-            return true
+            return pauseResult
         }
 
         override suspend fun resume(packageName: String, userId: Int) {
+            resumeError?.let { throw it }
             paused = false
             resumed = true
         }
@@ -116,6 +128,8 @@ class BackupUseCaseTest {
         var deletedIds: List<String> = emptyList()
         var lastBatchId: String? = null
 
+        var onWrite: (() -> Unit)? = null
+
         override suspend fun write(
             request: BackupRequest,
             overrides: Map<String, SnapshotOverride>,
@@ -126,6 +140,7 @@ class BackupUseCaseTest {
             parentIds: Map<SnapshotKind, String>?,
             onProgress: (BackupProgress) -> Unit
         ): Result<Unit> {
+            onWrite?.invoke()
             writeCount++
             lastBatchId = batchId
             return writeResult
@@ -394,5 +409,143 @@ class BackupUseCaseTest {
         assertTrue(result.isFailure)
         // 必须先拦：等 Rust 跳过删旧快照，仓库里会留下两份同 stamp 的快照
         assertEquals("锁定后不能覆盖", 0, writer.writeCount)
+    }
+
+    // ==================== 暂停恢复凭据与并发保护 ====================
+
+    @After
+    fun clearRecoveryHolds() {
+        listOf("com.test|0", "com.orphan|0", "com.fail|0").forEach(PausedAppRecovery::unmarkHeld)
+    }
+
+    @Test
+    fun `调 pause 之前 prefs 凭据已落盘，pause 失败后回滚且不解冻`() = runBlocking {
+        val key = "com.test|0"
+        val prefs = FakePrefs()
+        val control = FakeDevice().apply { pauseResult = false }
+        var credentialAtPause: Set<String> = emptySet()
+        control.onPause = { credentialAtPause = prefs.pausedApps() }
+
+        val result = useCase(prefs = prefs, control = control).backup(app(), setOf(BackupGroup.APK))
+
+        assertTrue(result.isSuccess)
+        assertEquals("调 device.pause 之前恢复凭据必须已写入 prefs", setOf(key), credentialAtPause)
+        assertTrue("pause 未成功时不留残留凭据", prefs.pausedApps().isEmpty())
+        assertFalse("pause 返回 false 不应触发 resume", control.resumed)
+    }
+
+    @Test
+    fun `pause 抛异常时清理凭据并继续执行备份`() = runBlocking {
+        val prefs = FakePrefs()
+        val control = FakeDevice().apply {
+            pauseError = IllegalStateException("root binder died")
+        }
+        val writer = FakeWriter()
+
+        val result = useCase(writer = writer, prefs = prefs, control = control)
+            .backup(app(), setOf(BackupGroup.APK))
+
+        assertTrue(result.isSuccess)
+        assertEquals(1, writer.writeCount)
+        assertTrue(prefs.pausedApps().isEmpty())
+        assertFalse(control.resumed)
+    }
+
+    @Test
+    fun `备份块执行期间凭据一直保留在 prefs，正常结束后清掉`() = runBlocking {
+        val prefs = FakePrefs()
+        val writer = FakeWriter()
+        var duringWrite: Set<String> = emptySet()
+        writer.onWrite = { duringWrite = prefs.pausedApps() }
+
+        val result = useCase(writer = writer, prefs = prefs).backup(app(), setOf(BackupGroup.APK))
+
+        assertTrue(result.isSuccess)
+        assertEquals("写仓库期间必须保留恢复凭据", setOf("com.test|0"), duringWrite)
+        assertTrue("正常结束后凭据被清理", prefs.pausedApps().isEmpty())
+    }
+
+    @Test
+    fun `解冻失败保留 prefs 凭据并摘掉活跃标记，resumeAll 能接手救回`() = runBlocking {
+        val key = "com.test|0"
+        val prefs = FakePrefs()
+        val control = FakeDevice().apply {
+            resumeError = IllegalStateException("应用解冻未完成")
+        }
+
+        val result = useCase(prefs = prefs, control = control).backup(app(), setOf(BackupGroup.APK))
+
+        assertTrue("解冻失败不应把已写好的备份判为失败", result.isSuccess)
+        assertEquals("解冻未确认成功时 prefs 凭据必须保留", setOf(key), prefs.pausedApps())
+
+        // 后续启动/恢复流程接手：activeHolds 已摘标，resumeAll 应当能救回并删凭据
+        val resumedPackages = mutableListOf<String>()
+        PausedAppRecovery.resumeAll(
+            prefs,
+            recoverOrphans = {},
+            resumeOne = { pkg, _ -> resumedPackages += pkg; true }
+        )
+
+        assertEquals(listOf("com.test"), resumedPackages)
+        assertTrue(prefs.pausedApps().isEmpty())
+    }
+
+    @Test
+    fun `resumeAll 跳过活跃持有项，孤儿恢复成功才删凭据`() = runBlocking {
+        val heldKey = "com.test|0"
+        val orphanKey = "com.orphan|0"
+        val failKey = "com.fail|0"
+        val prefs = FakePrefs().apply {
+            addPausedApp(heldKey)
+            addPausedApp(orphanKey)
+            addPausedApp(failKey)
+        }
+        PausedAppRecovery.markHeld(heldKey)
+
+        var keepSeen: List<String>? = null
+        val resumedPkgs = mutableListOf<String>()
+        PausedAppRecovery.resumeAll(
+            prefs,
+            recoverOrphans = { keep -> keepSeen = keep },
+            resumeOne = { pkg, _ -> resumedPkgs += pkg; pkg != "com.fail" }
+        )
+
+        assertEquals("孤儿冻结清理也应带上活跃 uid 对应的 key 信息", listOf(heldKey), keepSeen)
+        assertFalse("活跃备份持有的应用绝不能被 resumeAll 解冻", "com.test" in resumedPkgs)
+        assertTrue(heldKey in prefs.pausedApps())
+
+        assertTrue("孤儿恢复成功应从 prefs 移除", orphanKey !in prefs.pausedApps())
+        assertTrue("孤儿恢复未确认成功必须保留凭据", failKey in prefs.pausedApps())
+        assertTrue("com.fail" in resumedPkgs)
+    }
+
+    @Test
+    fun `Mutex 保证 resumeAll 不会与打标段并发读取活跃标记`() = runBlocking {
+        val heldKey = "com.test|0"
+        val prefs = FakePrefs().apply { addPausedApp(heldKey) }
+        var keepSeen: List<String>? = null
+        val resumedPkgs = mutableListOf<String>()
+
+        coroutineScope {
+            val holder = launch(start = CoroutineStart.UNDISPATCHED) {
+                PausedAppRecovery.withRecoveryLock {
+                    PausedAppRecovery.markHeld(heldKey)
+                    delay(150)
+                }
+            }
+            val recovery = launch {
+                PausedAppRecovery.resumeAll(
+                    prefs,
+                    recoverOrphans = { keep -> keepSeen = keep },
+                    resumeOne = { pkg, _ -> resumedPkgs += pkg; true }
+                )
+            }
+            holder.join()
+            recovery.join()
+        }
+
+        assertEquals(listOf(heldKey), keepSeen)
+        assertTrue(resumedPkgs.isEmpty())
+        assertEquals(setOf(heldKey), prefs.pausedApps())
     }
 }

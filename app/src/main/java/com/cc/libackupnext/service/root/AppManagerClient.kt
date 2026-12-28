@@ -10,6 +10,7 @@ import com.cc.libackupnext.service.IAppManagerService
 import com.cc.libackupnext.service.json.parseJson
 import com.cc.libackupnext.service.json.toJsonText
 import com.cc.libackupnext.util.AppLog
+import kotlinx.coroutines.CancellationException
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.IOException
@@ -64,16 +65,32 @@ object AppManagerClient {
     }
 
     /**
-     * 暂停应用：SIGSTOP 它在这个用户下的所有进程。
+     * 暂停应用：优先冻结 uid 父级 cgroup 并加替身锁，不支持时降级按包名匹配 SIGSTOP。
      *
-     * @return 是否真的有进程被暂停（应用没在跑时返回 false）
+     * @return 是否成功建立暂停；IPC / root 侧异常时记日志并返回 false
      */
     suspend fun pauseApp(packageName: String, userId: Int): Boolean =
-        runCatching { getService().pauseApp(packageName, userId) }.getOrDefault(false)
+        ipcOr(false, "pauseApp($packageName, $userId)") { getService().pauseApp(packageName, userId) }
 
-    /** 取消暂停：SIGCONT。失败忽略（进程可能已经退出了）。 */
-    suspend fun resumeApp(packageName: String, userId: Int) {
-        runCatching { getService().resumeApp(packageName, userId) }
+    /**
+     * 取消暂停（cgroup.freeze / SIGCONT）。
+     *
+     * @return 是否确认解除；IPC 或解冻失败记日志并返回 false（协程取消异常照常抛出）
+     */
+    suspend fun resumeApp(packageName: String, userId: Int): Boolean =
+        ipcOr(false, "resumeApp($packageName, $userId)") { getService().resumeApp(packageName, userId) }
+
+    /** 清理孤儿 cgroup 冻结锁；[keepKeys]（`包名|userId`）对应的正在备份的应用保持冻结。 */
+    suspend fun recoverOrphanFreezes(keepKeys: List<String>): Unit =
+        ipcOr(Unit, "recoverOrphanFreezes") { getService().recoverOrphanFreezes(keepKeys) }
+
+    /** 调 root binder：协程取消照常抛出，其余异常记日志并返回 [fallback]。 */
+    private suspend fun <T> ipcOr(fallback: T, label: String, block: suspend () -> T): T = try {
+        block()
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        AppLog.w(TAG, "$label failed", t)
+        fallback
     }
 
     /** 停止应用；应用没装或调用失败时忽略。 */

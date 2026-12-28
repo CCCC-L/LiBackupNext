@@ -155,12 +155,11 @@ private fun AppRoot(crashRecovery: Boolean) {
         }
     }
 
-    // 崩溃续命后的收尾：恢复被 SIGSTOP 的应用，别让它们一直卡在暂停状态
+    // 崩溃续命后的收尾：恢复仍被冻结的应用，别让它们一直卡在冻结状态。
     DisposableEffect(Unit) {
         AppLog.recoveryHook = {
             scope.launch(Dispatchers.IO) {
                 runCatching { PausedAppRecovery.resumeAll(container.backupPrefs) }
-                runCatching { container.backupPrefs.clearPausedApps() }
             }
         }
         onDispose { AppLog.recoveryHook = null }
@@ -201,7 +200,7 @@ private fun AppRoot(crashRecovery: Boolean) {
             // 升级后跑旧 dex 的问题它已经解决了；主动断一次只会白拆一个进程。
             scope.launch(Dispatchers.IO) {
                 AppManagerClient.warmUp()
-                // 上次备份如果被强杀，目标应用可能还停在 SIGSTOP 状态，这里恢复
+                // 上次备份如果被强杀，目标应用可能还卡在冻结状态，这里恢复
                 runCatching { PausedAppRecovery.resumeAll(container.backupPrefs) }
             }
         }

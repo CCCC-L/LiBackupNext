@@ -62,10 +62,16 @@ internal class RootDeviceGateway : DeviceGateway {
         AppManagerClient.unInstall(packageName, userId)
 
     override suspend fun pause(packageName: String, userId: Int): Boolean =
-        AppManagerClient.pauseApp(packageName, userId)
+        withContext(Dispatchers.IO) {
+            AppManagerClient.pauseApp(packageName, userId)
+        }
 
-    override suspend fun resume(packageName: String, userId: Int) =
-        AppManagerClient.resumeApp(packageName, userId)
+    override suspend fun resume(packageName: String, userId: Int) {
+        withContext(Dispatchers.IO) {
+            val ok = AppManagerClient.resumeApp(packageName, userId)
+            if (!ok) throw IllegalStateException("应用解冻未完成: $packageName")
+        }
+    }
 
     override suspend fun stop(packageName: String, userId: Int) =
         AppManagerClient.stopQuietly(packageName, userId)

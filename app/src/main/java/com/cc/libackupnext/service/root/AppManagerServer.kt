@@ -19,14 +19,14 @@ import android.os.ParcelFileDescriptor
 import android.os.ServiceManager
 import android.os.SystemClock
 import android.os.UserManagerHidden
-import android.system.Os
-import android.system.OsConstants
 import android.util.Log
 import androidx.core.graphics.createBitmap
 import com.cc.libackupnext.data.AppInfo
 import com.cc.libackupnext.data.json.OkResponse
 import com.cc.libackupnext.data.json.StatDirsRequest
 import com.cc.libackupnext.data.json.StatDirsResponse
+import com.cc.libackupnext.data.prefs.parsePausedAppKey
+import com.cc.libackupnext.data.prefs.pausedAppKey
 import com.cc.libackupnext.service.IAppManagerService
 import com.cc.libackupnext.service.json.parseJson
 import com.cc.libackupnext.service.json.toJsonText
@@ -124,6 +124,7 @@ object AppManagerServer {
                     mSystemContext.getSystemService(Context.ACTIVITY_SERVICE)
                 )
             }.getOrNull()
+            CgroupFreezer.init(mContext.filesDir)
         }
 
         override fun getUsers(): List<UserInfo> {
@@ -256,64 +257,35 @@ object AppManagerServer {
         }
 
         override fun pauseApp(packageName: String, userId: Int): Boolean {
-            return freezeProcesses(packageName, userId, frozen = true) > 0
+            if (packageName == mContext.packageName) return false
+            val info = runCatching {
+                mPackageManagerHidden.getPackageInfoAsUser(packageName, 0, userId)
+            }.getOrNull() ?: return false
+            val uid = info.applicationInfo?.uid ?: return false
+            @Suppress("DEPRECATION")
+            val sharedUserId = runCatching { info.sharedUserId }.getOrNull()
+            // 共享 uid 或系统 uid 不能冻整个 uid_<uid> 父级，退回只针对本包进程名的 SIGSTOP
+            val allowCgroup = sharedUserId == null && uid >= 10_000
+            return CgroupFreezer.pause(pausedAppKey(packageName, userId), packageName, uid, allowCgroup)
         }
 
-        override fun resumeApp(packageName: String, userId: Int) {
-            freezeProcesses(packageName, userId, frozen = false)
-        }
-
-        /**
-         * 冻结 / 解冻这个包的所有进程。
-         *
-         * @return 实际处理成功的进程数
-         */
-        private fun freezeProcesses(packageName: String, userId: Int, frozen: Boolean): Int {
-            if (packageName == mContext.packageName) return 0
-
+        override fun resumeApp(packageName: String, userId: Int): Boolean {
             val uid = runCatching {
                 mPackageManagerHidden.getPackageInfoAsUser(packageName, 0, userId)
                     .applicationInfo?.uid
-            }.getOrNull() ?: return 0
-
-            val signal = if (frozen) OsConstants.SIGSTOP else OsConstants.SIGCONT
-            var count = 0
-            for (pid in processIdsOf(uid, packageName)) {
-                if (runCatching { Os.kill(pid, signal) }.isSuccess) count++
-            }
-
-            return count
+            }.getOrNull()
+            return CgroupFreezer.resume(pausedAppKey(packageName, userId), packageName, uid)
         }
 
-        /**
-         * 找出「属于这个包」的进程。
-         */
-        private fun processIdsOf(uid: Int, packageName: String): List<Int> {
-            val names = runCatching { File("/proc").list() }.getOrNull() ?: return emptyList()
-            val pids = ArrayList<Int>()
-
-            for (name in names) {
-                val pid = name.toIntOrNull() ?: continue
-                val realUid = runCatching {
-                    File("/proc/$name/status").useLines { lines ->
-                        lines.firstOrNull { it.startsWith("Uid:") }
-                            ?.trim()
-                            ?.split(Regex("\\s+"))
-                            ?.getOrNull(1)
-                            ?.toIntOrNull()
-                    }
-                }.getOrNull()
-                if (realUid != uid) continue
-
-                // cmdline 是 NUL 分隔的，取第一段就是进程名
-                val cmdline = runCatching {
-                    File("/proc/$name/cmdline").readText().substringBefore('\u0000')
-                }.getOrDefault("")
-                if (cmdline != packageName && !cmdline.startsWith("$packageName:")) continue
-
-                pids.add(pid)
+        override fun recoverOrphanFreezes(keepKeys: List<String>) {
+            val keepUids = HashSet<Int>()
+            keepKeys.forEach { key ->
+                val (pkg, userId) = parsePausedAppKey(key) ?: return@forEach
+                runCatching {
+                    mPackageManagerHidden.getPackageInfoAsUser(pkg, 0, userId).applicationInfo?.uid
+                }.getOrNull()?.let(keepUids::add)
             }
-            return pids
+            CgroupFreezer.recoverOrphanFreezes(keepUids)
         }
 
         override fun freeze(packageName: String, userId: Int) {

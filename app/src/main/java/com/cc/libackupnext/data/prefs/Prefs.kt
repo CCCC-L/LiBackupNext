@@ -185,15 +185,25 @@ interface BackupPrefs : RestorePrefs {
     val extraDirsFlow: StateFlow<Set<String>>
 
     /**
-     * 记下被 SIGSTOP 暂停的应用（`包名|userId`）。
+     * 备份期间被暂停（cgroup.freeze 或降级 SIGSTOP）的应用凭据，key 格式见 [pausedAppKey]。
      *
-     * 备份结束会立刻清掉；万一进程被系统杀掉，下次启动据此恢复，
-     * 避免应用一直卡在暂停状态（用户看到的就是「应用打不开了」）。
+     * 在真正冻结前同步落盘，确认解冻成功后删除。若进程被强杀导致应用一直卡住
+     * （用户看到的就是「应用打不开了」），下次启动由 `PausedAppRecovery` 据此逐条恢复。
      */
     fun addPausedApp(key: String)
     fun removePausedApp(key: String)
     fun pausedApps(): Set<String>
     fun clearPausedApps()
+}
+
+/** 暂停应用凭据的 key（`包名|userId`）。 */
+fun pausedAppKey(packageName: String, userId: Int): String = "$packageName|$userId"
+
+/** 解析 [pausedAppKey]；包名为空或缺少合法 userId 时返回 null。 */
+fun parsePausedAppKey(key: String): Pair<String, Int>? {
+    val packageName = key.substringBefore('|')
+    val userId = key.substringAfter('|', "").toIntOrNull()
+    return if (packageName.isNotEmpty() && userId != null) packageName to userId else null
 }
 
 /**

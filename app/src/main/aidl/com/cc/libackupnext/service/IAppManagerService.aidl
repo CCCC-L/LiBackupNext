@@ -19,14 +19,18 @@ interface IAppManagerService {
   void forceStop(String packageName, int userId);
 
   /**
-   * 暂停应用：给它在这个用户下的所有进程发 SIGSTOP，备份期间文件不会再被改写。
+   * 暂停应用：优先冻结 uid 父级 cgroup（cgroup.freeze）并挂替身锁防外部解冻；
+   * 内核不支持或共享 uid / 系统 uid 时降级为按包名精确匹配的 SIGSTOP。
    *
-   * @return 是否有进程真的被暂停（应用没在跑就是 false）
+   * @return 是否成功建立暂停（cgroup 方式下即使应用当前没在跑也会预冻结防备份途中拉起）
    */
   boolean pauseApp(String packageName, int userId);
 
-  /** 取消暂停：SIGCONT。 */
-  void resumeApp(String packageName, int userId);
+  /**
+   * 取消暂停：先卸替身挂载再写 cgroup.freeze=0（或 SIGCONT），原地恢复。
+   * @return 是否确认解除；false 时调用方保留恢复凭据以便重试
+   */
+  boolean resumeApp(String packageName, int userId);
 
   void freeze(String packageName, int userId);
 
@@ -51,4 +55,10 @@ interface IAppManagerService {
    * @return 成功返回空字符串；失败返回具体原因
    */
   String setWifiEnabled(boolean enabled);
+
+  /**
+   * 清理不在 [keepKeys]（元素为 `包名|userId`）里的全部孤儿 cgroup 冻结与替身挂载。
+   * 用于进程被杀 / 崩溃后的收尾，避免正在进行的备份被误解冻。
+   */
+  void recoverOrphanFreezes(in List<String> keepKeys);
 }

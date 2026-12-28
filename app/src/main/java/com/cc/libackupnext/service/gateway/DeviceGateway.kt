@@ -59,13 +59,13 @@ interface DeviceGateway {
     // ==================== 备份期间的进程控制 ====================
 
     /**
-     * 暂停应用的所有进程（SIGSTOP），返回是否真的暂停了。
+     * 暂停应用（优先 cgroup.freeze 父级冻结并加替身锁，不支持时降级 SIGSTOP），返回是否成功建立暂停。
      *
      * 系统数据 / 目录没有进程可停，返回 false。
      */
     suspend fun pause(packageName: String, userId: Int): Boolean
 
-    /** 恢复被 [pause] 暂停的进程（SIGCONT）。 */
+    /** 恢复被 [pause] 冻结的应用（原地解冻）；未确认解冻完成时可抛异常，调用方据此保留恢复凭据。 */
     suspend fun resume(packageName: String, userId: Int)
 
     /** 静默停掉应用（恢复前用）；失败不抛，调用方不关心。 */

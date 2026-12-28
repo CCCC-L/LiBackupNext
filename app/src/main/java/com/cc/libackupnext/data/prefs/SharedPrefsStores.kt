@@ -300,23 +300,32 @@ internal class SharedBackupPrefs(context: Context) : BackupPrefs {
             .sorted()
             .toSet()
 
+    private val pausedLock = Any()
+
     override fun addPausedApp(key: String) {
-        val current = pausedApps()
-        if (key in current) return
-        prefs.edit { putStringSet(Keys.PAUSED_APPS, current + key) }
+        synchronized(pausedLock) {
+            val current = pausedApps()
+            if (key in current) return
+            prefs.edit(commit = true) { putStringSet(Keys.PAUSED_APPS, current + key) }
+        }
     }
 
     override fun removePausedApp(key: String) {
-        val current = pausedApps()
-        if (key !in current) return
-        prefs.edit { putStringSet(Keys.PAUSED_APPS, current - key) }
+        synchronized(pausedLock) {
+            val current = pausedApps()
+            if (key !in current) return
+            prefs.edit(commit = true) { putStringSet(Keys.PAUSED_APPS, current - key) }
+        }
     }
 
-    override fun pausedApps(): Set<String> =
+    override fun pausedApps(): Set<String> = synchronized(pausedLock) {
         prefs.getStringSet(Keys.PAUSED_APPS, emptySet())?.toSet() ?: emptySet()
+    }
 
     override fun clearPausedApps() {
-        prefs.edit { remove(Keys.PAUSED_APPS) }
+        synchronized(pausedLock) {
+            prefs.edit(commit = true) { remove(Keys.PAUSED_APPS) }
+        }
     }
 }
 

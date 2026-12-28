@@ -100,7 +100,7 @@ object AppLog {
     private val dateFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
     private val fullFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.US)
 
-    /** 崩溃收尾（恢复 SIGSTOP 应用等重活）由 UI 层注册，AppLog 不反向依赖业务层。 */
+    /** 崩溃收尾（恢复被冻结应用等重活）由 UI 层注册，AppLog 不反向依赖业务层。 */
     @Volatile
     var recoveryHook: (() -> Unit)? = null
 

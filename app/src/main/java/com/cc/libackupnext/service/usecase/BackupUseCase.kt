@@ -2,6 +2,7 @@ package com.cc.libackupnext.service.usecase
 
 import com.cc.libackupnext.data.prefs.BackupPrefs
 import com.cc.libackupnext.data.prefs.RepoDisplay
+import com.cc.libackupnext.data.prefs.pausedAppKey
 import com.cc.libackupnext.data.BackupEntry
 import com.cc.libackupnext.data.BackupGroup
 import com.cc.libackupnext.data.BackupRequest
@@ -17,6 +18,10 @@ import com.cc.libackupnext.service.gateway.RepoReader
 import com.cc.libackupnext.service.gateway.RepoWriter
 import com.cc.libackupnext.util.AppLog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 备份的业务编排：一次「用户点了备份」到底做了什么。
@@ -81,6 +86,7 @@ internal class DefaultBackupUseCase(
 
     private companion object {
         const val TAG = "BackupUseCase"
+        const val RESUME_TIMEOUT_MS = 20_000L
     }
 
     override suspend fun backup(
@@ -205,26 +211,58 @@ internal class DefaultBackupUseCase(
     }
 
     /**
-     * 备份期间暂停目标应用：给它所有进程发 SIGSTOP，文件就不会再被改写。
+     * 备份期间冻结目标应用（cgroup.freeze 优先，降级 SIGSTOP），保证写仓库期间应用不会醒来改数据。
      *
-     * 备份结束（成功或失败）立刻 SIGCONT 恢复；同时记一份到 BackupPrefs，
-     * 万一进程被杀，下次启动会把残留的暂停恢复掉。
+     * 冻结前先写 prefs 凭据并打活跃标记；结束后在 `NonCancellable` 中解冻，确认成功才删 prefs，
+     * 失败则保留 prefs 交给 [PausedAppRecovery.resumeAll] 接手恢复。
      */
     private suspend fun <T> withAppPaused(app: AppInfo, block: suspend () -> T): T {
-        // 只有应用有进程可停：固定目标（Wi-Fi / 联系人 / 通话记录 / 短信）和文件夹都没有。
-        // 别拿文件夹的绝对路径去调 pause —— 那是一次注定失败的 IPC。
         if (BackupTarget.of(app) != BackupTarget.APP) return block()
 
-        val key = "${app.packageName}|${app.userId}"
-        val paused = device.pause(app.packageName, app.userId)
-        if (paused) backupPrefs.addPausedApp(key)
+        val key = pausedAppKey(app.packageName, app.userId)
+        val paused = PausedAppRecovery.withRecoveryLock {
+            withContext(Dispatchers.IO) {
+                backupPrefs.addPausedApp(key)
+                PausedAppRecovery.markHeld(key)
+                val cleanup = {
+                    runCatching { backupPrefs.removePausedApp(key) }
+                    PausedAppRecovery.unmarkHeld(key)
+                }
+                val ok = try {
+                    device.pause(app.packageName, app.userId)
+                } catch (t: CancellationException) {
+                    cleanup()
+                    throw t
+                } catch (t: Throwable) {
+                    AppLog.w(TAG, "pause failed for $key", t)
+                    false
+                }
+                if (!ok) cleanup()
+                ok
+            }
+        }
 
         return try {
             block()
         } finally {
             if (paused) {
-                device.resume(app.packageName, app.userId)
-                backupPrefs.removePausedApp(key)
+                withContext(NonCancellable + Dispatchers.IO) {
+                    val resumed = withTimeoutOrNull(RESUME_TIMEOUT_MS) {
+                        try {
+                            device.resume(app.packageName, app.userId)
+                            true
+                        } catch (t: Throwable) {
+                            AppLog.w(TAG, "resume error for $key", t)
+                            false
+                        }
+                    } ?: false
+                    if (resumed) {
+                        runCatching { backupPrefs.removePausedApp(key) }
+                    } else {
+                        AppLog.w(TAG, "resume not confirmed for $key, keep paused prefs for recovery")
+                    }
+                    PausedAppRecovery.withRecoveryLock { PausedAppRecovery.unmarkHeld(key) }
+                }
             }
         }
     }
