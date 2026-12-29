@@ -7,12 +7,37 @@ import com.cc.libackupnext.service.json.parseJson
 import com.cc.libackupnext.service.json.toJsonText
 import com.cc.libackupnext.util.AppLog
 import java.nio.ByteBuffer
-
-/**
- * 一次 native 调用的通用外壳：映射共享内存 → 写请求帧 → 调 native → 读响应帧。
- */
+import java.util.concurrent.ConcurrentHashMap
 
 private const val TAG = "RusticServer"
+
+/** 单通道常驻槽上限：覆盖 restore / prune / warmUp 与前台查询并发，各自拿独立槽不串行互等。 */
+private const val MAX_POOLED_NATIVE_BUFFERS = 4
+
+private class NativeBufferSlot(val shared: SharedMemory, val buffer: ByteBuffer)
+
+private val nativeBufferPools = ConcurrentHashMap<String, ChannelBufferPool<NativeBufferSlot>>()
+
+/**
+ * 按通道复用共享内存槽，避免每次 create/map/close（close 只关 fd，解映射要等 GC）。
+ * 每次调用前 writeFrameAt 都会覆盖 offset 0 的帧头与长度，不依赖槽内旧数据。
+ */
+private fun nativeBufferPool(channel: NativeChannel): ChannelBufferPool<NativeBufferSlot> =
+    nativeBufferPools.getOrPut(channel.name) {
+        ChannelBufferPool(
+            maxPooled = MAX_POOLED_NATIVE_BUFFERS,
+            create = {
+                val shared = SharedMemory.create(channel.name, channel.size)
+                try {
+                    NativeBufferSlot(shared, shared.mapReadWrite())
+                } catch (t: Throwable) {
+                    shared.close()
+                    throw t
+                }
+            },
+            dispose = { it.shared.close() },
+        )
+    }
 
 /** 从请求 JSON 里取主进程透传的操作 id，让两侧日志能串成一条链。 */
 internal fun opOf(request: String): String? = runCatching {
@@ -31,11 +56,11 @@ internal fun failureJson(response: OkResponse?, fallback: String): String = OkRe
 ).toJsonText()
 
 /**
- * 简单请求：把 JSON 写进共享内存，调 native，成功返回空串、失败返回响应 JSON。
+ * 简单请求：写请求帧 → 调 native → 读响应，成功返回空串、失败返回响应 JSON。
  *
- * @param nativeError native 库没加载成功时的固定错误；非空就直接返回它
+ * @param nativeError native 库未加载成功的错误；非空时不调 native 直接返回
  * @param failText 失败时的文案前缀，例如「修改备注失败」
- * @param channel 用哪块共享内存，默认 rustic；rclone 侧传 [RCLONE_CHANNEL]
+ * @param channel 走哪个通道的缓冲区池，默认 rustic；rclone 侧传 [RCLONE_CHANNEL]
  */
 internal fun runSimpleNative(
     request: String,
@@ -49,34 +74,24 @@ internal fun runSimpleNative(
     val startedAt = System.currentTimeMillis()
 
     return try {
-        val shared = SharedMemory.create(channel.name, channel.size)
-        try {
-            val buffer = shared.mapReadWrite()
+        nativeBufferPool(channel).withBuffer { slot ->
+            val buffer = slot.buffer
             writeFrameAt(buffer, 0, request)
 
             // 进度不在这里读：Rust 直接写进主进程建的进度区，主进程自己按槽读
             val code = native(buffer)
-            val raw = runCatching { readFrameAt(buffer, 0) }.getOrNull()
-            val response = raw?.let {
-                runCatching { it.parseJson<OkResponse>() }.getOrNull()
-            }
+            val response = runCatching { readFrameAt(buffer, 0).parseJson<OkResponse>() }.getOrNull()
             // 软失败（ok=false）由主进程 BackendMessage.record 记，这里只记调用本身没跑通
             if (code != 0 || response == null) {
-                AppLog.w(
-                    TAG,
-                    "$failText code=$code 耗时=${System.currentTimeMillis() - startedAt}ms",
-                    op = op
-                )
+                AppLog.w(TAG, "$failText code=$code 耗时=${System.currentTimeMillis() - startedAt}ms", op = op)
             }
 
-            // 和原来的 optBoolean("ok", true) 一致：拿不到 / 解析不了响应当成功
-            if (code == 0 && (response == null || response.ok)) {
+            // 响应缺失或解析失败按成功处理（沿用旧 optBoolean("ok", true) 语义）
+            if (code == 0 && response?.ok != false) {
                 ""
             } else {
                 failureJson(response, "$failText（code=$code）")
             }
-        } finally {
-            shared.close()
         }
     } catch (t: Throwable) {
         AppLog.e(TAG, "${failText}异常", t, op)
@@ -85,11 +100,11 @@ internal fun runSimpleNative(
 }
 
 /**
- * 查询请求：把 JSON 写进共享内存，调 native，把结果 JSON 原样返回给主进程解析。
+ * 查询请求：写请求帧 → 调 native → 把响应 JSON 原样返回给主进程解析。
  *
- * @param nativeError native 库没加载成功时的固定错误；非空就包成 ok=false 的响应
+ * @param nativeError native 库未加载成功的错误；非空时不调 native 直接返回
  * @param failText 失败时的文案前缀，例如「查询失败」
- * @param channel 用哪块共享内存，默认 rustic；rclone 侧传 [RCLONE_CHANNEL]
+ * @param channel 走哪个通道的缓冲区池，默认 rustic；rclone 侧传 [RCLONE_CHANNEL]
  */
 internal fun runQueryNative(
     request: String,
@@ -98,37 +113,25 @@ internal fun runQueryNative(
     failText: String = "查询失败",
     channel: NativeChannel = RUSTIC_CHANNEL,
 ): String {
-    nativeError?.let { error ->
-        return OkResponse(ok = false, error = error).toJsonText()
-    }
+    nativeError?.let { return OkResponse(ok = false, error = it).toJsonText() }
     val op = opOf(request)
     val startedAt = System.currentTimeMillis()
 
     return try {
-        val shared = SharedMemory.create(channel.name, channel.size)
-        try {
-            val buffer = shared.mapReadWrite()
+        nativeBufferPool(channel).withBuffer { slot ->
+            val buffer = slot.buffer
             writeFrameAt(buffer, 0, request)
 
             val code = native(buffer)
             val response = runCatching { readFrameAt(buffer, 0) }.getOrNull()
             if (code != 0 || response == null) {
-                AppLog.w(
-                    TAG,
-                    "$failText code=$code 耗时=${System.currentTimeMillis() - startedAt}ms",
-                    op = op
-                )
+                AppLog.w(TAG, "$failText code=$code 耗时=${System.currentTimeMillis() - startedAt}ms", op = op)
             }
 
             response ?: OkResponse(ok = false, error = "$failText（code=$code）").toJsonText()
-        } finally {
-            shared.close()
         }
     } catch (t: Throwable) {
         AppLog.e(TAG, "${failText}异常", t, op)
-        OkResponse(
-            ok = false,
-            error = "${failText}异常：${t.message ?: t.javaClass.simpleName}"
-        ).toJsonText()
+        OkResponse(ok = false, error = "${failText}异常：${t.message ?: t.javaClass.simpleName}").toJsonText()
     }
 }
