@@ -35,7 +35,12 @@ import com.cc.libackupnext.ui.theme.ColorSpecOptions
 import com.cc.libackupnext.ui.theme.ColorStyleOptions
 import com.cc.libackupnext.ui.theme.ThemeSettings
 
-private enum class AppearancePicker { SEED, STYLE, SPEC }
+/** 外观分组里打开的选项弹窗。[title] 同时用于卡片标题和弹窗标题，保证两处一致。 */
+private enum class AppearancePicker(val title: String) {
+    SEED("配色"),
+    STYLE("色彩风格"),
+    SPEC("色彩标准")
+}
 
 /** 设置页的「外观」分组：配色、色彩风格、色彩标准。改完立刻换色，无需重启。 */
 @Composable
@@ -47,7 +52,7 @@ fun AppearanceSection() {
         { shape ->
             SettingsCard(
                 shape = shape,
-                title = "配色",
+                title = AppearancePicker.SEED.title,
                 subtitle = ThemeSettings.seedLabel,
                 onClick = { picker = AppearancePicker.SEED }
             )
@@ -55,7 +60,7 @@ fun AppearanceSection() {
         { shape ->
             SettingsCard(
                 shape = shape,
-                title = "色彩风格",
+                title = AppearancePicker.STYLE.title,
                 subtitle = ThemeSettings.styleLabel,
                 onClick = { picker = AppearancePicker.STYLE }
             )
@@ -63,7 +68,7 @@ fun AppearanceSection() {
         { shape ->
             SettingsCard(
                 shape = shape,
-                title = "色彩标准",
+                title = AppearancePicker.SPEC.title,
                 subtitle = ThemeSettings.specLabel,
                 onClick = { picker = AppearancePicker.SPEC }
             )
@@ -71,16 +76,19 @@ fun AppearanceSection() {
     )
 
     when (picker) {
-        AppearancePicker.SEED -> SeedPickerDialog(onDismiss = { picker = null })
+        AppearancePicker.SEED -> SeedPickerDialog(
+            title = AppearancePicker.SEED.title,
+            onDismiss = { picker = null }
+        )
         AppearancePicker.STYLE -> SingleChoiceDialog(
-            title = "色彩风格",
+            title = AppearancePicker.STYLE.title,
             options = ColorStyleOptions,
             selected = ThemeSettings.style,
             onSelect = ThemeSettings::setStyle,
             onDismiss = { picker = null }
         )
         AppearancePicker.SPEC -> SingleChoiceDialog(
-            title = "色彩标准",
+            title = AppearancePicker.SPEC.title,
             options = ColorSpecOptions,
             selected = ThemeSettings.specVersion,
             onSelect = ThemeSettings::setSpecVersion,
@@ -91,9 +99,9 @@ fun AppearanceSection() {
 }
 
 @Composable
-private fun SeedPickerDialog(onDismiss: () -> Unit) {
+private fun SeedPickerDialog(title: String, onDismiss: () -> Unit) {
     AppDialog(
-        title = "配色",
+        title = title,
         onDismiss = onDismiss,
         confirmText = "取消",
         onConfirm = onDismiss,

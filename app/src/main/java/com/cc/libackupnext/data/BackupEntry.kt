@@ -48,8 +48,14 @@ data class BackupEntry(
         snapshots.filter { snapshot -> groups.any { it.covers(snapshot.kind()) } }
 }
 
-/** 备份 / 恢复进度里的一步。 */
-enum class BackupStepStatus { WAITING, RUNNING, DONE, SKIPPED, FAILED }
+/** 备份 / 恢复进度里的一步。*/
+enum class BackupStepStatus(val text: String) {
+    WAITING("等待"),
+    RUNNING("进行中"),
+    DONE("完成"),
+    SKIPPED("跳过"),
+    FAILED("失败")
+}
 
 data class BackupStep(
     val kind: SnapshotKind,

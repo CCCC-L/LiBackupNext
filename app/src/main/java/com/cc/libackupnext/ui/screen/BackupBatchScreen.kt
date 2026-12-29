@@ -934,7 +934,7 @@ fun BackupBatchScreen(
         topBar = {
             AppTopBar(
                 viewModel = viewModel,
-                title = if (mode == BackupBatchMode.CREATE) "新建备份" else "管理备份",
+                title = mode.title,
                 // 应用和文件夹都「属于某个用户」；这一页的行是按当前用户展开的，切用户有意义
                 showUserButton = targets.any { it.isApp || it == BackupTarget.DIR },
                 // 系统数据页是固定三行，没有可排序的内容
@@ -1003,15 +1003,7 @@ fun BackupBatchScreen(
                 // 两个批量页互相切换，不再显示「新建 / 管理」入口
                 moreMenuContent = { onDismiss ->
                     DropdownMenuItem(
-                        text = {
-                            Text(
-                                if (mode == BackupBatchMode.CREATE) {
-                                    "切换到管理备份"
-                                } else {
-                                    "切换到新建备份"
-                                }
-                            )
-                        },
+                        text = { Text("切换到${mode.other.title}") },
                         onClick = {
                             onDismiss()
                             onSwitchMode()

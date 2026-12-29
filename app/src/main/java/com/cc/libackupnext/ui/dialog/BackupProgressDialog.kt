@@ -167,7 +167,7 @@ fun BackupProgressDialog(
                     .forEach { step ->
                         Text(
                             text = "${backupStepTitle(step.kind, isRestore)}:" +
-                                    backupStepStatusText(step) +
+                                    step.status.text +
                                     unreadableSuffix(step),
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -409,14 +409,6 @@ private fun transferText(transferred: Long, speed: Long, isRestore: Boolean): St
 private fun backupStepTitle(kind: SnapshotKind, isRestore: Boolean): String = when (kind) {
     SnapshotKind.MEDIA -> MEDIA_STEP_TITLE
     else -> (if (isRestore) "恢复" else "备份") + kind.key
-}
-
-private fun backupStepStatusText(step: BackupStep): String = when (step.status) {
-    BackupStepStatus.WAITING -> "等待"
-    BackupStepStatus.RUNNING -> "进行中"
-    BackupStepStatus.DONE -> "完成"
-    BackupStepStatus.SKIPPED -> "跳过"
-    BackupStepStatus.FAILED -> "失败"
 }
 
 /** 这一步有文件读不出来时在UI中显示。 */

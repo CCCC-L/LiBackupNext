@@ -41,8 +41,15 @@ import com.cc.libackupnext.ui.theme.ThemeSettings
 import com.cc.libackupnext.util.AppLog
 import kotlinx.coroutines.launch
 
-/** 配置弹窗的两种用途。 */
-enum class ProfileMode { EXPORT, IMPORT }
+/** 配置弹窗的两种用途：标题、确认按钮文案和进行中文案。 */
+enum class ProfileMode(
+    val title: String,
+    val confirmLabel: String,
+    val workingText: String
+) {
+    EXPORT("导出配置", "导出", "正在导出…"),
+    IMPORT("恢复配置", "恢复", "正在读取…")
+}
 
 /**
  * 导出 / 恢复配置的弹窗。
@@ -97,7 +104,7 @@ fun ProfileTransferDialog(
 
     // 状态行：进度、校验提示和错误共用同一格，不会同时出现
     val statusText = when {
-        working -> if (isExport) "正在导出…" else "正在读取…"
+        working -> mode.workingText
         mismatch -> "两次输入的密码不一致"
         else -> error
     }
@@ -156,7 +163,7 @@ fun ProfileTransferDialog(
         contentPadding = PaddingValues(vertical = 20.dp)
     ) {
         Text(
-            text = if (isExport) "导出配置" else "恢复配置",
+            text = mode.title,
             style = AppDialogTitleStyle,
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp)
@@ -247,7 +254,7 @@ fun ProfileTransferDialog(
             Spacer(Modifier.weight(1f))
             TextButton(onClick = onDismiss, enabled = !working) { Text("取消") }
             TextButton(onClick = { start() }, enabled = canSubmit) {
-                Text(if (isExport) "导出" else "恢复")
+                Text(mode.confirmLabel)
             }
         }
     }
