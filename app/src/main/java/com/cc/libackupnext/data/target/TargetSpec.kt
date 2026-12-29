@@ -179,7 +179,7 @@ object TargetSpecs {
                     .mapNotNull { group ->
                         group.kinds.firstOrNull()?.let { kind -> counts[kind] }?.let { group to it }
                     }
-                    .joinToString(" · ") { (group, count) -> "${group.title} $count" }
+                    .joinToString(" · ") { (group, count) -> "$count 条${group.title}" }
                     .ifBlank { "—" }
             },
             helpLines = listOf(

@@ -179,7 +179,7 @@ class TargetSpecsTest {
     @Test
     fun `短彩信把短信和彩信分开列`() {
         val counts = mapOf(SnapshotKind.SMS to 22, SnapshotKind.MMS to 2)
-        assertEquals("短信 22 · 彩信 2", TargetSpecs.of(BackupTarget.SMS).countText(counts))
+        assertEquals("22 条短信 · 2 条彩信", TargetSpecs.of(BackupTarget.SMS).countText(counts))
     }
 
     @Test

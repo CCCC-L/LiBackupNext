@@ -710,7 +710,7 @@ fun AppListScreen(
                                     viewModel.refresh()
                                     viewModel.refreshSystemData()
                                 },
-                                // 副标题是条数：已保存 12 个 / 共 123 个 / 短信 22 · 彩信 2
+                                // 副标题是条数：已保存 12 个 / 共 123 个 / 22 条短信 · 2 条彩信
                                 subtitleOf = { row ->
                                     row.target.countText(systemCounts)
                                 }

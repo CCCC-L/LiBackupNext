@@ -16,7 +16,7 @@ fun BackupTarget.systemCounts(counts: Map<SnapshotKind, Int>): List<Pair<BackupG
     }
 
 /**
- * 「系统信息」页的副标题：已保存 12 个 / 共 123 个 / 共 86 条 / 短信 22 · 彩信 2。
+ * 「系统信息」页的副标题：已保存 12 个 / 共 123 个 / 共 86 条 / 22 条短信 · 2 条彩信。
  */
 fun BackupTarget.countText(counts: Map<SnapshotKind, Int>): String =
     TargetSpecs.of(this).countText(counts)
