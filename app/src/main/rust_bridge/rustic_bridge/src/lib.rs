@@ -833,8 +833,15 @@ fn init_repo(
 ) -> Result<(), Failure> {
     // 本地路径和 remote:/rest:/opendal: 走同一个工厂，不再用文件系统判断仓库是否存在。
     // 建库要写 config / key，远端首次建目录可能慢，按重档给预算。
-    let backends =
-        repository_backends(path, &with_budget(options, Budget::Bulk), Budget::Bulk, None, false, false)?;
+    let backends = repository_backends(
+        path,
+        &with_budget(options, Budget::Bulk),
+        Budget::Bulk,
+        None,
+        false,
+        false,
+        ReportScope::Task,
+    )?;
     let repo_opts = repo_options();
     let credentials = Credentials::password(password);
 
@@ -879,8 +886,15 @@ fn repo_layout(path: &str, options: &BTreeMap<String, String>) -> Result<RepoLay
     // 200 + 空列表，keys/data/index/snapshots 的「列成功 = 存在」全是假阳性，
     // 空目录会被判成缺件。config 在 = 完整仓库，不在 = 空目录（建不建库由主进程定）。
     // 只是读一个 config，算快操作
-    let backends =
-        repository_backends(path, &with_budget(options, Budget::Fast), Budget::Fast, None, false, false)?;
+    let backends = repository_backends(
+        path,
+        &with_budget(options, Budget::Fast),
+        Budget::Fast,
+        None,
+        false,
+        false,
+        ReportScope::Query,
+    )?;
     let repository =
         Repository::new(&repo_options(), &backends)?;
 
@@ -1190,15 +1204,26 @@ fn retryable(error: &rustic_core::RusticError) -> bool {
     text.contains("status server error") || text.contains("error sending request for url")
 }
 
+/// 错误上报范围：决定远程失败时要不要动全局任务状态。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportScope {
+    /// 备份 / 恢复 / 整理 / 建库等正式任务：写 `interrupted` 帧、清缓存并置 `cancel` 让任务快速收尾。
+    Task,
+    /// 只读查询（概况 / 快照列表 / 仓库布局）：失败只回传本次错误，不碰全局进度帧与共享缓存。
+    Query,
+}
+
 /// 远程后端的重试层 + 收尾层。
 ///
 /// 重试放在这里：rustic 自带的 `retry` 在 `RestBackend` 内部，用尽才交出错误，
 /// 外层没机会决定节奏 —— 所以 `with_budget` 把它的 `retry` 设成 0。写操作重试
 /// 要整包重发（`content.clone()`）。
-/// 传输层真断时仍写 `interrupted` 帧 + 置 `cancel`，只是时机挪到「重试用尽」。
+/// 传输层真断时 [ReportScope::Task] 写 `interrupted` 帧 + 置 `cancel`（重试用尽才触发）；
+/// [ReportScope::Query] 只交还原始错误，不影响在跑任务。
 struct ErrorReportingBackend {
     inner: Arc<dyn WriteBackend>,
     policy: RetryPolicy,
+    scope: ReportScope,
     /// 已经报过断连。并发的在途请求可能同时失败，只有第一个写帧。
     reported: AtomicBool,
     /// 报过之后所有读写直接失败，让 archiver 快速收尾。
@@ -1209,10 +1234,11 @@ struct ErrorReportingBackend {
 }
 
 impl ErrorReportingBackend {
-    fn new(inner: Arc<dyn WriteBackend>, policy: RetryPolicy) -> Self {
+    fn new(inner: Arc<dyn WriteBackend>, policy: RetryPolicy, scope: ReportScope) -> Self {
         Self {
             inner,
             policy,
+            scope,
             reported: AtomicBool::new(false),
             cancel: AtomicBool::new(false),
             first_failure: Mutex::new(None),
@@ -1290,6 +1316,11 @@ impl ErrorReportingBackend {
             _ => return,
         };
         let reason = classified.reason;
+        if self.scope == ReportScope::Query {
+            // 原始 Err 照常回传给本次调用（reason / path 不受影响），但不碰全局状态
+            rust_log(5, &format!("只读查询失败（{reason:?}）：{error}"));
+            return;
+        }
         // 抢报告权：并发的在途请求会同时失败，只有第一个写帧
         if self.reported.swap(true, Ordering::SeqCst) {
             return;
@@ -2469,6 +2500,7 @@ fn repository_backends(
     cancel_generation: Option<u64>,
     count_upload: bool,
     allow_parallel: bool,
+    scope: ReportScope,
 ) -> Result<RepositoryBackends, Failure> {
     // 必须在流水线构造前设置（窗口在构造时被读走）。
     pariter::set_defaults(READAHEAD, WINDOW);
@@ -2484,8 +2516,10 @@ fn repository_backends(
         let backend = LocalWriteBackend::new(path, backend_options)?;
         let inner: Arc<dyn WriteBackend> = Arc::new(backend);
         let inner = wrap_cancel(inner, cancel_generation);
-        // 预取线程要自己发请求，把底层后端留一份给窗口缓存（见 WindowCache::prefetch）
-        DATA_WINDOWS.attach(inner.clone());
+        // 预取线程用自己留的后端发请求（见 WindowCache::prefetch）；只读查询不覆盖
+        if scope == ReportScope::Task {
+            DATA_WINDOWS.attach(inner.clone());
+        }
         return Ok(RepositoryBackends::new(
             Arc::new(PackCachingBackend::new(inner)),
             None,
@@ -2501,6 +2535,7 @@ fn repository_backends(
         let reporting: Arc<dyn WriteBackend> = Arc::new(ErrorReportingBackend::new(
             backends.repository(),
             RetryPolicy::of(budget),
+            scope,
         ));
         // 整理仓库才计上传字节：在错误上报层外层，重试成功只计一次
         if count_upload {
@@ -2525,7 +2560,10 @@ fn repository_backends(
 
     // 整包缓存永远在最外层：它自己不产生 IO，只是把目录遍历时的分片读换成一次整包读，
     // 真正的读还是由下面这层发出去的（所以整包那次同样有超时、重试和断连上报）。
-    DATA_WINDOWS.attach(base);
+    // 预取后端同样只由任务维护
+    if scope == ReportScope::Task {
+        DATA_WINDOWS.attach(base);
+    }
     Ok(RepositoryBackends::new(
         Arc::new(PackCachingBackend::new(inner)),
         backends.repo_hot(),
@@ -2621,20 +2659,21 @@ fn with_budget(
 ///
 /// 缓存槽（[OPEN_REPO] / [OPEN_INDEXED] / [OPEN_BACKUP]）和独立开库的操作
 /// （[prune_repo] / [prune_estimate]）都走这一个函数；`cancel_generation` 只有估算传
-/// `Some`，其余传 `None`。
+/// `Some`，其余传 `None`。`scope` 决定后端失败时是否上报全局断连。
 fn open_repo(
     config: &RepoConfig,
     budget: Budget,
     cancel_generation: Option<u64>,
+    scope: ReportScope,
 ) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
-    open_repo_inner(config, budget, cancel_generation, false, false)
+    open_repo_inner(config, budget, cancel_generation, false, false, scope)
 }
 
 /// 整理仓库专用：远程上传计数 + pack 并发上传（repack 会写新 pack）。
 fn open_prune_repo(
     config: &RepoConfig,
 ) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
-    open_repo_inner(config, Budget::Bulk, None, true, true)
+    open_repo_inner(config, Budget::Bulk, None, true, true, ReportScope::Task)
 }
 
 fn open_repo_inner(
@@ -2643,6 +2682,7 @@ fn open_repo_inner(
     cancel_generation: Option<u64>,
     count_upload: bool,
     allow_parallel: bool,
+    scope: ReportScope,
 ) -> Result<rustic_core::Repository<rustic_core::OpenStatus>, Failure> {
     let backends = repository_backends(
         &config.path,
@@ -2651,6 +2691,7 @@ fn open_repo_inner(
         cancel_generation,
         count_upload,
         allow_parallel,
+        scope,
     )?;
 
     let repository = Repository::new_with_progress(&repo_options(), &backends, BridgeProgressBars)?
@@ -2770,11 +2811,13 @@ fn clear_repo_cache() {
     OPEN_REPO.clear();
 }
 
-/// 取仓库：命中缓存就直接复用（省掉 scrypt 派生），否则打开并缓存。
+/// 取仓库：命中缓存就直接复用（省掉 scrypt 派生），否则按 [ReportScope::Query] 打开并缓存。
 fn open_repo_cached() -> Result<Arc<Repository<rustic_core::OpenStatus>>, Failure> {
     let config = repo_config()?;
     let key = repo_key(&config);
-    OPEN_REPO.get_or_open(key, || Ok(Arc::new(open_repo(&config, Budget::Fast, None)?)))
+    OPEN_REPO.get_or_open(key, || {
+        Ok(Arc::new(open_repo(&config, Budget::Fast, None, ReportScope::Query)?))
+    })
 }
 
 /// 缓存里只留 UI 真用到的字段。
@@ -3043,6 +3086,7 @@ fn early_snapshot_ids(config: &RepoConfig) -> Result<Vec<SnapshotId>, Failure> {
     let inner: Arc<dyn WriteBackend> = Arc::new(ErrorReportingBackend::new(
         backends.repository(),
         RetryPolicy::of(Budget::Fast),
+        ReportScope::Query,
     ));
     let ids = inner.list(FileType::Snapshot)?;
     Ok(ids.into_iter().map(SnapshotId::from).collect())
@@ -3153,7 +3197,8 @@ fn open_indexed_repo_cached() -> Result<Arc<Repository<rustic_core::IndexedFullS
     // 不能用 [open_repo_cached] 那份：它是 `Budget::Fast`，恢复必须 `Budget::Bulk`。
     // 预算跟着仓库走，混用等于把恢复的超时降级。
     OPEN_INDEXED.get_or_open_serialized(key, || {
-        Ok(Arc::new(open_repo(&config, Budget::Bulk, None)?.to_indexed()?))
+        let repo = open_repo(&config, Budget::Bulk, None, ReportScope::Task)?;
+        Ok(Arc::new(repo.to_indexed()?))
     })
 }
 
@@ -3209,7 +3254,7 @@ fn open_backup_repo(
     config: &RepoConfig,
 ) -> Result<Arc<Repository<rustic_core::IndexedIdsStatus>>, Failure> {
     Ok(Arc::new(
-        open_repo_inner(config, Budget::Bulk, None, false, true)?.to_indexed_ids()?,
+        open_repo_inner(config, Budget::Bulk, None, false, true, ReportScope::Task)?.to_indexed_ids()?,
     ))
 }
 
@@ -3846,7 +3891,7 @@ fn prune_repo() -> Result<(), Failure> {
 fn prune_estimate() -> Result<u64, Failure> {
     let generation = PRUNE_GENERATION.load(Ordering::SeqCst);
     let config = repo_config()?;
-    let repository = open_repo(&config, Budget::Bulk, Some(generation))?;
+    let repository = open_repo(&config, Budget::Bulk, Some(generation), ReportScope::Task)?;
 
     let options = prune_options();
     let plan = repository
@@ -5977,9 +6022,12 @@ mod tests {
         backup_repo, cancelled_error, cancelled_error_marked, classify_http_status,
         clear_active_progress, describe_error, init_repo, object_path, progress_slots,
         read_frame_at, repo_layout, set_active_progress, set_current_stage, set_repo,
-        BackupItem, BackupRequest, BytesProgress, Failure, ProgressCtx, Reason, WireError,
+        BackupItem, BackupRequest, Budget, BytesProgress, ErrorReportingBackend, Failure,
+        ProgressCtx, Reason, ReportScope, RetryPolicy, WireError,
     };
-    use rustic_core::RusticProgress;
+    use bytes::Bytes;
+    use rustic_core::{BytesList, FileType, Id, ReadBackend, RusticProgress, WriteBackend};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
     /// 8 字节对齐的槽区（真机上来自 mmap，页对齐）。
@@ -6037,6 +6085,172 @@ mod tests {
         assert!(!text.contains("RUST_BACKTRACE"), "{text}");
         // 认不出原因时不能硬猜一个类别：主进程会拿原文兜底，编错了比不编更糟
         assert_eq!(failure.reason, None, "{text}");
+    }
+
+    /// 所有读写都返回超时的假后端（`list` 默认走 `list_with_size`）。
+    struct TimeoutBackend;
+
+    fn timeout_error() -> Box<rustic_core::RusticError> {
+        rustic_core::RusticError::with_source(
+            rustic_core::ErrorKind::InputOutput,
+            "operation timed out",
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "operation timed out"),
+        )
+    }
+
+    impl ReadBackend for TimeoutBackend {
+        fn location(&self) -> String {
+            "timeout-mock".to_string()
+        }
+
+        fn list_with_size(&self, _tpe: FileType) -> rustic_core::RusticResult<Vec<(Id, u32)>> {
+            Err(timeout_error())
+        }
+
+        fn read_full(&self, _tpe: FileType, _id: &Id) -> rustic_core::RusticResult<Bytes> {
+            Err(timeout_error())
+        }
+
+        fn read_partial(
+            &self,
+            _tpe: FileType,
+            _id: &Id,
+            _cacheable: bool,
+            _offset: u32,
+            _length: u32,
+        ) -> rustic_core::RusticResult<Bytes> {
+            Err(timeout_error())
+        }
+
+        fn warmup_path(&self, _tpe: FileType, _id: &Id) -> String {
+            String::new()
+        }
+    }
+
+    impl WriteBackend for TimeoutBackend {
+        fn write_bytes(
+            &self,
+            _tpe: FileType,
+            _id: &Id,
+            _cacheable: bool,
+            _content: BytesList,
+        ) -> rustic_core::RusticResult<()> {
+            Err(timeout_error())
+        }
+
+        fn remove(&self, _tpe: FileType, _id: &Id, _cacheable: bool) -> rustic_core::RusticResult<()> {
+            Err(timeout_error())
+        }
+    }
+
+    /// 装上「data 步骤 running」的全局进度端，返回槽区指针供断言。
+    fn install_running_progress(mem: &mut [u64]) -> *const u8 {
+        let ptr = mem.as_mut_ptr() as *mut u8;
+        let progress = Arc::new(unsafe { ProgressCtx::borrowed(ptr, &TEST_STAGES) });
+        progress.emit_state("data", "running", "");
+        set_active_progress(progress);
+        ptr as *const u8
+    }
+
+    fn cache_generations() -> (u64, u64, u64) {
+        (
+            super::OPEN_REPO.generation.load(Ordering::SeqCst),
+            super::OPEN_INDEXED.generation.load(Ordering::SeqCst),
+            super::SNAPSHOT_GENERATION.load(Ordering::SeqCst),
+        )
+    }
+
+    /// 只读查询超时：原始 reason 照常回传，但不写 interrupted 帧、不清共享缓存、不置 cancel。
+    #[test]
+    fn query_failure_does_not_disturb_running_task() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_active_progress();
+        let mut mem = test_region();
+        let ptr = install_running_progress(&mut mem);
+        let generations_before = cache_generations();
+
+        // Fast 档零重试，直接进 report() 收尾分支
+        let backend = ErrorReportingBackend::new(
+            Arc::new(TimeoutBackend),
+            RetryPolicy::of(Budget::Fast),
+            ReportScope::Query,
+        );
+
+        for _ in 0..2 {
+            let error = backend.list(FileType::Snapshot).unwrap_err();
+            assert_eq!(describe_error(&error).reason, Some(Reason::Timeout));
+            assert!(!error.to_string().contains("cancelled:"), "查询不应被短路：{error}");
+            assert!(!backend.is_cancelled(), "查询失败不能置 cancel");
+        }
+
+        assert_eq!(cache_generations(), generations_before, "查询失败不能清共享缓存");
+        let value = slot_json(ptr, "data");
+        assert_eq!(value["state"], "running", "查询失败不能写 interrupted：{value}");
+        assert_eq!(value["reason"], "");
+
+        clear_active_progress();
+        set_current_stage("");
+    }
+
+    /// 任务后端保持原行为：超时写 interrupted 帧并置 cancel，后续请求走短路。
+    #[test]
+    fn task_failure_still_interrupts_and_cancels() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_active_progress();
+        let mut mem = test_region();
+        let ptr = install_running_progress(&mut mem);
+        let generations_before = cache_generations();
+
+        let backend = ErrorReportingBackend::new(
+            Arc::new(TimeoutBackend),
+            RetryPolicy::of(Budget::Fast),
+            ReportScope::Task,
+        );
+
+        let error = backend.list(FileType::Snapshot).unwrap_err();
+        assert_eq!(describe_error(&error).reason, Some(Reason::Timeout));
+        assert!(backend.is_cancelled(), "任务断连必须置 cancel");
+        assert_ne!(cache_generations(), generations_before, "任务断连要清缓存代数");
+
+        let value = slot_json(ptr, "data");
+        assert_eq!(value["state"], "interrupted", "{value}");
+        assert_eq!(value["reason"], "timeout", "{value}");
+
+        let short_circuit = backend.list(FileType::Snapshot).unwrap_err();
+        assert!(short_circuit.to_string().contains("cancelled:timeout"), "{short_circuit}");
+
+        clear_active_progress();
+        set_current_stage("");
+    }
+
+    /// 只读查询不能把自己的 Fast 后端挂进恢复预取窗口的全局槽。
+    #[test]
+    fn query_backends_do_not_replace_restore_prefetch_backend() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rustic-query-attach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().to_string();
+        let build = |scope| {
+            super::repository_backends(&path, &Default::default(), Budget::Fast, None, false, false, scope)
+                .unwrap();
+        };
+
+        let sentinel: Arc<dyn WriteBackend> = Arc::new(TimeoutBackend);
+        super::DATA_WINDOWS.attach(sentinel.clone());
+
+        build(ReportScope::Query);
+        assert!(
+            Arc::ptr_eq(super::DATA_WINDOWS.inner.lock().unwrap().as_ref().unwrap(), &sentinel),
+            "只读查询覆盖了恢复预取后端"
+        );
+
+        build(ReportScope::Task);
+        assert!(
+            !Arc::ptr_eq(super::DATA_WINDOWS.inner.lock().unwrap().as_ref().unwrap(), &sentinel),
+            "任务后端应更新预取槽"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 404 单独归类并带路径；401/403 不变；5xx 不动仍归连不上；其他 4xx 归拒绝请求。
@@ -6415,9 +6629,16 @@ mod tests {
         backup_repo(&request, progress).expect("backup 应该成功");
 
         // 用仓库 API 读回快照，确认两个源目录的内容都进去了
-        let backends =
-            super::repository_backends(&repo, &Default::default(), super::Budget::Fast, None, false, false)
-                .unwrap();
+        let backends = super::repository_backends(
+            &repo,
+            &Default::default(),
+            super::Budget::Fast,
+            None,
+            false,
+            false,
+            super::ReportScope::Task,
+        )
+        .unwrap();
         let mut options = rustic_core::RepositoryOptions::default();
         options.no_cache = true;
         let opened = rustic_core::Repository::new(&options, &backends)
@@ -7254,7 +7475,13 @@ mod tests {
 
         let generation = super::PRUNE_GENERATION.load(Ordering::SeqCst);
         let config = super::repo_config().unwrap();
-        let repository = super::open_repo(&config, super::Budget::Bulk, Some(generation)).unwrap();
+        let repository = super::open_repo(
+            &config,
+            super::Budget::Bulk,
+            Some(generation),
+            super::ReportScope::Task,
+        )
+        .unwrap();
 
         repository
             .prune_plan(&super::prune_options())
