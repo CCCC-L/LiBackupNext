@@ -4,15 +4,22 @@ import android.net.IpConfiguration;
 import dev.rikka.tools.refine.RefineAs;
 
 /**
- * 隐藏 API 存根：`WifiConfiguration` 上公开 SDK 里没有的那个 getter。
- *
- * 静态 IP 存在 `IpConfiguration` 里，但 `WifiConfiguration` 只公开了 setter，
- * 读出来只能走这个隐藏方法。
+ * 隐藏 API 存根：`WifiConfiguration` 的静态 IP 读写与 `addSecurityParams`。
+ * `setIpConfiguration()` 到 API 33 才公开，Android 12 恢复静态 IP 与过渡模式写入经 Refine 落到真类。
  */
 @RefineAs(WifiConfiguration.class)
 public class WifiConfigurationHidden {
 
   public IpConfiguration getIpConfiguration() {
+    throw new RuntimeException("Stub!");
+  }
+
+  public void setIpConfiguration(IpConfiguration ipConfiguration) {
+    throw new RuntimeException("Stub!");
+  }
+
+  /** 参数是 securityType（非 keyMgmt 位值）；过渡模式逐个添加可避免退化成纯 WPA3。 */
+  public void addSecurityParams(int securityType) {
     throw new RuntimeException("Stub!");
   }
 }

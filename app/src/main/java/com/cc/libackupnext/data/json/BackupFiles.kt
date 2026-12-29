@@ -50,11 +50,47 @@ data class WifiNetworkDto(
     val password: String,
     val hidden: Boolean,
     @SerialName("key_mgmt") val keyMgmt: List<Int>,
+    /** 是否为启用状态（false = 在系统里被停用）；null 为老快照未记录，恢复时按启用处理。 */
+    val enabled: Boolean? = null,
     @SerialName("mac_random") val macRandom: Int? = null,
     val ip: StaticIpDto? = null,
-    @SerialName("wep_keys") val wepKeys: List<String>? = null,
-    @SerialName("wep_tx_key") val wepTxKey: Int? = null,
-    val proxy: ProxyDto? = null
+    val proxy: ProxyDto? = null,
+    val enterprise: WifiEnterpriseDto? = null,
+    /** 仅为兼容解析保留：识别并跳过老快照里的 WEP 条目；不再导出，默认 null 不会写进新 JSON。 */
+    @SerialName("wep_keys") val wepKeys: List<String>? = null
+)
+
+/**
+ * 企业网（802.1X）参数；API 等级不够的可空字段不写。
+ *
+ * [caCerts] 存 Base64（X.509 DER）内联证书，但框架常把证书转存 keystore 后只回读别名，
+ * 因此同时存 [caCertAliases] / [caPath] 供同机重绑。EAP-TLS 私钥不跨机搬运，
+ * 只存 [clientKeyAlias] 供本机 keystore 别名仍在时恢复。
+ */
+@Serializable
+data class WifiEnterpriseDto(
+    @SerialName("eap_method") val eapMethod: Int,
+    @SerialName("phase2_method") val phase2Method: Int,
+    val identity: String? = null,
+    @SerialName("anonymous_identity") val anonymousIdentity: String? = null,
+    /** 明文密码；若框架只给掩码则为 `"*"`，恢复前会被判为不可重建。 */
+    val password: String? = null,
+    @SerialName("domain_suffix_match") val domainSuffixMatch: String? = null,
+    @SerialName("alt_subject_match") val altSubjectMatch: String? = null,
+    @SerialName("subject_match") val subjectMatch: String? = null,
+    @SerialName("decorated_identity_prefix") val decoratedIdentityPrefix: String? = null,
+    val plmn: String? = null,
+    val realm: String? = null,
+    /** 内联 CA 证书（Base64 X.509 DER），跨机恢复的主要凭据。 */
+    @SerialName("ca_certs") val caCerts: List<String>? = null,
+    /** keystore 里的 CA 证书别名（去掉了 `keystore://CACERT_` 前缀），用于同机重绑 CA。 */
+    @SerialName("ca_cert_aliases") val caCertAliases: List<String>? = null,
+    @SerialName("ca_path") val caPath: String? = null,
+    @SerialName("client_key_alias") val clientKeyAlias: String? = null,
+    /** Android 13+ TOFU（首次信任）。 */
+    @SerialName("trust_on_first_use") val trustOnFirstUse: Boolean? = null,
+    /** Android 14+ 最低 TLS 版本。 */
+    @SerialName("min_tls_version") val minTlsVersion: Int? = null
 )
 
 @Serializable

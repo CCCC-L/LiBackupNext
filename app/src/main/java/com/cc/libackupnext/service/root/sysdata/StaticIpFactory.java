@@ -16,8 +16,6 @@ import java.util.List;
  * 都不在 SDK 里（运行时是 public），靠 hidden-api 里的 Refine 存根来调；而
  * `IpConfiguration.IpAssignment` 在 android.jar 里连嵌套类都不存在，只能写成
  * 带 `$` 的顶层类型名 —— Kotlin 的标识符不允许 `$`，所以这一小段放在 Java 里。
- *
- * 调用方记得先判断 `Build.VERSION.SDK_INT >= 33`：`setIpConfiguration` 是 33 才公开的。
  */
 public final class StaticIpFactory {
 
