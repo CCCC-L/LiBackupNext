@@ -326,7 +326,11 @@ class MainViewModel(
     /** 「其他」页条数：这几个数是别的应用随时会改的，不能只信进应用时那次。 */
     fun refreshSystemData() {
         viewModelScope.launch {
-            _systemDataCounts.value = reader.systemDataCounts()
+            val counts = reader.systemDataCounts()
+            // IPC 失败时 gateway 返回空 map，别用它把已有条数清成「—」
+            if (counts.isNotEmpty() || _systemDataCounts.value.isEmpty()) {
+                _systemDataCounts.value = counts
+            }
         }
     }
 

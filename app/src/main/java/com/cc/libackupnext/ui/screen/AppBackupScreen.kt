@@ -657,7 +657,14 @@ fun AppBackupScreen(
                     backupErrorDetail = BackendErrors.detailOf(outcome.error)
                 }
             }
+            // 系统数据（Wi-Fi 等）恢复即使报错或中断也可能已部分写入，条数都要重算一次
+            if (target.isFixed) viewModel.refreshSystemData()
         }
+    }
+
+    // 进入固定目标（系统数据）详情页时重读本机条数，避免显示进应用时的旧值
+    LaunchedEffect(target, displayApp.packageName) {
+        if (target.isFixed) viewModel.refreshSystemData()
     }
 
     // 进入页面 / 仓库概况刷新后，按包名 tag 查一次仓库（写后只重读一次）

@@ -26,8 +26,10 @@ import java.util.BitSet
 /**
  * 已保存的 Wi-Fi（含明文密码）。
  *
- * `WifiManager.getConfiguredNetworks()` 只返回本应用创建的网络，拿不到别的；
- * 系统接口 `getPrivilegedConfiguredNetworks()` 返回全部且带明文密码。
+ * 公开 `getConfiguredNetworks()` 只返回本应用创建的网络，必须走隐藏接口
+ * `getPrivilegedConfiguredNetworks()` 才能拿到全量与明文密码。系统会把过渡模式拆成
+ * 同 `networkId` 的多行返回，因此 `count` 与 `export` 共用 `mergedWifiDtos`，按 SSID 收敛，
+ * 保证界面「x 个网络」与快照 `wifi.json` 条数一致。
  */
 internal object WifiHandler : SystemDataHandler {
 
@@ -36,11 +38,11 @@ internal object WifiHandler : SystemDataHandler {
     override val kind: SnapshotKind = SnapshotKind.WIFI
 
     override fun count(context: Context): Int? = runCatching {
-        wifiConfigs(context).size
+        mergedWifiDtos(context).size
     }.onFailure { AppLog.w(TAG, "统计 Wi-Fi 失败", it) }.getOrNull()
 
     override fun export(context: Context): String =
-        WifiBackupFile(networks = wifiConfigs(context).map { exportWifiConfig(it) }).toJsonText()
+        WifiBackupFile(networks = mergedWifiDtos(context)).toJsonText()
 
     override fun restore(context: Context, text: String): RestoreResult =
         restoreWifi(context, text.parseJson<WifiBackupFile>())
@@ -53,6 +55,9 @@ internal object WifiHandler : SystemDataHandler {
         val hidden = Refine.unsafeCast<WifiManagerHidden>(manager)
         return hidden.privilegedConfiguredNetworks.orEmpty()
     }
+
+    private fun mergedWifiDtos(context: Context): List<WifiNetworkDto> =
+        mergeWifiDtosBySsid(wifiConfigs(context).map { exportWifiConfig(it) })
 
     /**
      * 每个网络存成可读的 JSON。
@@ -272,4 +277,24 @@ internal object WifiHandler : SystemDataHandler {
     )
 
     private const val WIFI_WEP_KEY_COUNT = 4
+}
+
+/**
+ * 按 SSID 收敛导出列表：剔除空白 SSID；同 SSID 同密码合并 `key_mgmt` 并集并补齐缺失字段；
+ * 同 SSID 不同密码保留首条，与恢复「同名不覆盖」一致。
+ */
+internal fun mergeWifiDtosBySsid(dtos: List<WifiNetworkDto>): List<WifiNetworkDto> {
+    val groups = dtos.filter { it.ssid.isNotBlank() }.groupBy { it.ssid }
+    return groups.values.map { group ->
+        val first = group.first()
+        if (group.size == 1) return@map first
+
+        val compatible = group.filter { it.password == first.password }
+        first.copy(
+            keyMgmt = compatible.flatMap { it.keyMgmt }.filter { it >= 0 }.distinct().sorted(),
+            macRandom = first.macRandom ?: compatible.firstNotNullOfOrNull { it.macRandom },
+            ip = first.ip ?: compatible.firstNotNullOfOrNull { it.ip },
+            proxy = first.proxy ?: compatible.firstNotNullOfOrNull { it.proxy }
+        )
+    }
 }
