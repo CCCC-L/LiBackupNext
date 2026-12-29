@@ -576,7 +576,7 @@ fun WelcomeScreen(
                 )
             },
             onDismiss = { importUri = null },
-            onFinished = {
+            onRestored = {
                 importUri = null
                 // 初始化失败时留在仓库页，表单和错误都在眼前
                 scope.launch { cardPager.animateScrollToPage(0) }

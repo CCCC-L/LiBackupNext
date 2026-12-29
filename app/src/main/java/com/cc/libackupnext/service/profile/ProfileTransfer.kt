@@ -46,10 +46,10 @@ sealed interface ProfileRead {
  */
 interface ProfileTransfer {
 
-    /** 把当前配置用 [password] 加密后写到用户选定的 [uri]。 */
+    /** 把当前配置写到用户选定的 [uri]：[password] 非空时整份加密，留空时写明文 JSON。 */
     suspend fun export(uri: Uri, password: CharArray): Result<Unit>
 
-    /** 解密并解析用户选定的文件；不写任何数据。 */
+    /** 读取并解析用户选定的文件；不写任何数据。 */
     suspend fun read(uri: Uri, password: CharArray): ProfileRead
 
     /** 覆盖写入。调用方负责在成功后同步主题 / 列表 / 日志级别。 */
@@ -82,9 +82,10 @@ class PrefsProfileTransfer(
                 settings = readSettings(),
                 repos = repoPrefs.savedRepos.map { it.toProfileDto() }
             )
-            // 整份加密：明文只在内存里存在一下，落盘的是信封 + 密文
-            val bytes = ProfileCipher.encrypt(ProfileCodec.encode(profile), password)
-                .toByteArray(Charsets.UTF_8)
+            val plain = ProfileCodec.encode(profile)
+            // 加密与否共用同一份 JSON 载荷，读取端按信封标记分流
+            val outputText = if (password.isEmpty()) plain else ProfileCipher.encrypt(plain, password)
+            val bytes = outputText.toByteArray(Charsets.UTF_8)
             val output = context.contentResolver.openOutputStream(uri, "w")
                 ?: error("系统没有返回可写的输出流")
             output.use { it.write(bytes) }
@@ -99,12 +100,7 @@ class PrefsProfileTransfer(
                 input.use { it.readBytes().toString(Charsets.UTF_8) }
             }.getOrElse { return@withContext ProfileRead.Failed(ProfileError.UNREADABLE) }
 
-            val plaintext = when (val decrypted = ProfileCipher.decrypt(text, password)) {
-                is ProfileDecrypt.Failed -> return@withContext ProfileRead.Failed(decrypted.error)
-                is ProfileDecrypt.Ok -> decrypted.plaintext
-            }
-
-            when (val decoded = ProfileCodec.decode(plaintext, BuildConfig.VERSION_CODE)) {
+            when (val decoded = ProfileCodec.decodeFile(text, password, BuildConfig.VERSION_CODE)) {
                 is ProfileDecode.Failed -> ProfileRead.Failed(decoded.error)
                 is ProfileDecode.Ok -> ProfileRead.Ok(decoded.profile)
             }

@@ -50,6 +50,11 @@ class ProfileCodecTest {
 
     private fun decode(text: String) = ProfileCodec.decode(text, current)
 
+    private fun assertDecodeError(expected: ProfileError, decoded: ProfileDecode) {
+        assertTrue("应当失败：$decoded", decoded is ProfileDecode.Failed)
+        assertEquals(expected, (decoded as ProfileDecode.Failed).error)
+    }
+
     // ==================== 正常路径 ====================
 
     @Test
@@ -231,5 +236,72 @@ class ProfileCodecTest {
     fun `没有仓库时也照常导出`() {
         val text = ProfileCodec.encode(profile())
         assertTrue(text.contains("\"repos\": []"))
+    }
+
+    // ==================== 明文 / 加密统一读取（密码选填） ====================
+
+    @Test
+    fun `明文文件不带密码就能读`() {
+        val original = profile()
+        val decoded = ProfileCodec.decodeFile(ProfileCodec.encode(original), CharArray(0), current)
+
+        assertTrue(decoded is ProfileDecode.Ok)
+        assertEquals(original, (decoded as ProfileDecode.Ok).profile)
+    }
+
+    @Test
+    fun `明文文件多输了密码也照常读`() {
+        val original = profile()
+        val decoded = ProfileCodec.decodeFile(
+            ProfileCodec.encode(original), "多余密码".toCharArray(), current
+        )
+
+        assertTrue(decoded is ProfileDecode.Ok)
+        assertEquals(original, (decoded as ProfileDecode.Ok).profile)
+    }
+
+    @Test
+    fun `加密文件正确密码照常解开`() {
+        val original = profile().copy(
+            repos = listOf(
+                ProfileRepoDto(
+                    id = "1",
+                    name = "仓库",
+                    protocol = "local",
+                    path = "/data/repo",
+                    password = "repo-pass"
+                )
+            )
+        )
+        val encrypted = ProfileCipher.encrypt(ProfileCodec.encode(original), "file-pass".toCharArray())
+        val decoded = ProfileCodec.decodeFile(encrypted, "file-pass".toCharArray(), current)
+
+        assertTrue(decoded is ProfileDecode.Ok)
+        assertEquals(original, (decoded as ProfileDecode.Ok).profile)
+    }
+
+    @Test
+    fun `加密文件不带密码时提示需要密码`() {
+        val encrypted = ProfileCipher.encrypt(ProfileCodec.encode(profile()), "file-pass".toCharArray())
+        assertDecodeError(
+            ProfileError.PASSWORD_REQUIRED,
+            ProfileCodec.decodeFile(encrypted, CharArray(0), current)
+        )
+    }
+
+    @Test
+    fun `加密文件密码错误时仍报密码错误`() {
+        val encrypted = ProfileCipher.encrypt(ProfileCodec.encode(profile()), "file-pass".toCharArray())
+        assertDecodeError(
+            ProfileError.WRONG_PASSWORD,
+            ProfileCodec.decodeFile(encrypted, "wrong".toCharArray(), current)
+        )
+    }
+
+    @Test
+    fun `统一入口读非配置文件仍判为不是配置文件`() {
+        listOf("", "   ", "随便一段文字", "{\"hello\":1}").forEach { text ->
+            assertDecodeError(ProfileError.NOT_PROFILE, ProfileCodec.decodeFile(text, CharArray(0), current))
+        }
     }
 }

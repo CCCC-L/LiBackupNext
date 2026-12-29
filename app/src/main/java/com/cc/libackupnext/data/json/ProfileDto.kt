@@ -12,7 +12,7 @@ data class ProfileDto(
     val tags: Map<String, Set<String>>,
     val blocklist: Set<String>,
     val settings: ProfileSettingsDto,
-    /** 已保存的仓库清单（含密码与远程服务凭据，靠外层加密保护）。必填。 */
+    /** 已保存的仓库清单（含密码与远程服务凭据；导出密码留空时会以明文落盘）。必填。 */
     val repos: List<ProfileRepoDto>
 )
 
@@ -20,8 +20,8 @@ data class ProfileDto(
  * 一条已保存仓库的记录。
  *
  * 完整带 `password` 和协议凭据 —— 换台设备恢复后可以直接切换，不用一个个重输。
- * 它们之所以能这么放，是因为整个文件在落盘前就被加密了；**不要**在别处复用这个 DTO
- * 去写明文文件。
+ * 保护方式取决于导出时有没有填密码：填了整份 AES-GCM 加密，留空则是用户明确选择的明文导出。
+ * **不要**在导出流程以外复用这个 DTO 去落盘。
  */
 @Serializable
 data class ProfileRepoDto(

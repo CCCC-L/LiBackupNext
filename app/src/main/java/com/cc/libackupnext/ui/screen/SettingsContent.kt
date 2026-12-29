@@ -481,16 +481,17 @@ fun SettingsContent(
 
     // 导出 / 恢复共用一个弹窗：失败原因就地显示，不再用 toast
     profileMode?.let { mode ->
+        val closeDialog = {
+            profileMode = null
+            importUri = null
+        }
         ProfileTransferDialog(
             mode = mode,
             fileUri = if (mode == ProfileMode.IMPORT) importUri else null,
-            onDismiss = {
-                profileMode = null
-                importUri = null
-            },
-            onFinished = {
-                profileMode = null
-                importUri = null
+            onDismiss = closeDialog,
+            onExported = closeDialog,
+            onRestored = {
+                closeDialog()
                 // 恢复会换掉标签 / 黑名单 / 设置 / 仓库清单，页面得重新取一次初值
                 prefsVersion++
                 onSettingChanged()

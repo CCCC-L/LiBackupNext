@@ -28,7 +28,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
-import com.cc.libackupnext.service.profile.ProfileError
 import com.cc.libackupnext.service.profile.ProfileFiles
 import com.cc.libackupnext.service.profile.ProfileRead
 import com.cc.libackupnext.data.json.ProfileDto
@@ -54,10 +53,12 @@ fun ProfileTransferDialog(
     /** 恢复时已经选好的文件；导出时为 null。 */
     fileUri: Uri? = null,
     onDismiss: () -> Unit,
-    /** 写入成功、关窗之前回调：引导页拿它把仓库回填到表单。 */
+    /** 导出成功后的收尾：只关弹窗（导出没改任何设置，不该触发列表重载）。纯导入调用方可省略。 */
+    onExported: () -> Unit = {},
+    /** 恢复写入成功、关窗之前回调：引导页拿它把仓库回填到表单。 */
     onImported: (ProfileDto) -> Unit = {},
-    /** 成功后的收尾：关弹窗 + 刷新列表。 */
-    onFinished: () -> Unit
+    /** 恢复成功后的收尾：关弹窗 + 刷新列表。 */
+    onRestored: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val transfer = LocalProfileTransfer.current
@@ -83,23 +84,20 @@ fun ProfileTransferDialog(
             val result = transfer.export(uri, password.toCharArray())
             working = false
             result
-                .onSuccess { onFinished() }
+                .onSuccess { onExported() }
                 .onFailure { error = it.message ?: "未知错误" }
         }
     }
 
-    /**
-     * 两次密码不一致的提示。
-     * 只在「确认框已经输到和密码一样长」时才提示
-     */
+    // 确认框输到和密码一样长仍不一致才提示，免得刚敲第一个字就报错
     val mismatch = isExport &&
             password.isNotEmpty() &&
             confirmPassword.length >= password.length &&
             password != confirmPassword
 
-    // 状态行：进度和错误共用同一行，两者不会同时出现
+    // 状态行：进度、校验提示和错误共用同一格，不会同时出现
     val statusText = when {
-        working -> if (isExport) "正在导出…" else "正在解密…"
+        working -> if (isExport) "正在导出…" else "正在读取…"
         mismatch -> "两次输入的密码不一致"
         else -> error
     }
@@ -128,26 +126,23 @@ fun ProfileTransferDialog(
                 ThemeSettings.install(viewPrefs)
                 AppLog.setVerbose(viewPrefs.verboseLog)
                 onImported(read.profile)
-                onFinished()
+                onRestored()
             } else {
                 working = false
                 // 密码留在框里：错了改一个字再点一次就行，不用从头敲
-                error = (read as ProfileRead.Failed).error.message()
+                error = (read as ProfileRead.Failed).error.message
             }
         }
     }
 
     val canSubmit = !working && when {
-        isExport -> password.isNotBlank() && password == confirmPassword
-        else -> fileUri != null && password.isNotBlank()
+        // 密码和确认框一致即可：两者都为空就是明文导出
+        isExport -> password == confirmPassword
+        // 密码选填：明文文件直接读，加密文件留空会在读取时报「请输入密码」
+        else -> fileUri != null
     }
 
     if (!visible) return
-
-    /**
-     * 状态行：进度和错误共用同一格，高度固定 24dp（正好一行字）。
-     */
-    val statusHeight = 24.dp
 
     AppSurfaceDialog(
         onDismissRequest = { if (!working) onDismiss() },
@@ -168,11 +163,8 @@ fun ProfileTransferDialog(
         )
 
         Text(
-            text = if (isExport) {
-                "文件会用这个密码加密，里面包含仓库密码。"
-            } else {
-                "将覆盖当前的标签、黑名单、设置和仓库清单，且无法恢复。"
-            },
+            text = if (isExport) "文件里包含仓库密码，请注意保管。"
+            else "将覆盖当前的标签、黑名单、设置和仓库清单，且无法恢复。未加密的文件无需密码。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 24.dp, vertical = 4.dp)
@@ -193,7 +185,7 @@ fun ProfileTransferDialog(
                         password = it
                         error = null
                     },
-                    label = "密码",
+                    label = "密码（选填，留空不加密，明文导出）",
                     enabled = !working
                 )
                 Spacer(modifier = Modifier.height(8.dp))
@@ -213,17 +205,17 @@ fun ProfileTransferDialog(
                         password = it
                         error = null
                     },
-                    label = "配置文件密码",
+                    label = "配置文件密码（选填）",
                     enabled = !working
                 )
             }
         }
 
-        // 进度 / 错误 / 校验提示都落在这固定的一格：谁也不挤谁，弹窗也不跟着跳
+        // 固定 24dp（一行字）：谁也不挤谁，弹窗也不跟着跳
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(statusHeight)
+                .height(24.dp)
                 .padding(horizontal = 24.dp),
             contentAlignment = Alignment.CenterStart
         ) {
@@ -259,12 +251,4 @@ fun ProfileTransferDialog(
             }
         }
     }
-}
-
-private fun ProfileError.message(): String = when (this) {
-    ProfileError.NOT_PROFILE -> "这不是 LiBackupNext 的配置文件"
-    ProfileError.INCOMPLETE -> "配置文件不完整或已损坏"
-    ProfileError.TOO_NEW -> "文件来自更新版本，请先升级应用"
-    ProfileError.WRONG_PASSWORD -> "密码错误"
-    ProfileError.UNREADABLE -> "无法读取该文件"
 }

@@ -2,6 +2,9 @@ package com.cc.libackupnext.service.profile
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import java.security.SecureRandom
 import java.util.Base64
 import javax.crypto.Cipher
@@ -20,8 +23,8 @@ sealed interface ProfileDecrypt {
 /**
  * 配置文件的加解密。
  *
- * 文件里现在装着仓库密码，所以**整份加密**，不是挑几个字段加密 ——
- * 部分加密除了让实现变复杂，什么也保护不了。
+ * 文件里装着仓库密码，填了密码就**整份加密**，不挑几个字段部分加密 ——
+ * 部分加密除了让实现变复杂，什么也保护不了。密码留空时由调用方直接写明文。
  *
  * 结构是「明文信封 + 密文载荷」：
  * ```
@@ -32,7 +35,7 @@ sealed interface ProfileDecrypt {
  */
 object ProfileCipher {
 
-    /** 信封上的标记：用来区分「不是本应用的文件」和「密码错了」。 */
+    /** 信封上的标记：区分「加密信封」「明文配置」和「不是本应用的文件」。 */
     private const val FORMAT = "LiBackupNext-profile"
 
     /** 信封版本。将来换算法时加一，读取端只拒绝比自己新的。 */
@@ -102,6 +105,13 @@ object ProfileCipher {
             payload = encode(payload)
         )
         return EnvelopeJson.encodeToString(Envelope.serializer(), envelope)
+    }
+
+    /** 是不是加密信封：只认信封上的 `format` 标记，明文配置 JSON 没有这个键。 */
+    fun isEnvelope(text: String): Boolean {
+        val obj = runCatching { EnvelopeJson.parseToJsonElement(text) }.getOrNull() as? JsonObject
+            ?: return false
+        return (obj["format"] as? JsonPrimitive)?.contentOrNull == FORMAT
     }
 
     fun decrypt(text: String, password: CharArray): ProfileDecrypt {
