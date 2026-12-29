@@ -27,6 +27,8 @@ import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.RepoReader
 import com.cc.libackupnext.service.json.encodePendingBatch
 import com.cc.libackupnext.service.json.loadPendingBatch
+import com.cc.libackupnext.service.operation.OperationState
+import com.cc.libackupnext.service.operation.operationState as globalOperationState
 import com.cc.libackupnext.service.target.TargetListing
 import com.cc.libackupnext.ui.util.AppIconStore
 import com.cc.libackupnext.util.AppLog
@@ -64,6 +66,7 @@ class MainViewModel(
     private val device: DeviceGateway,
     private val blocklist: Blocklist,
     private val appTags: AppTags,
+    private val operationState: OperationState = globalOperationState,
 ) : AndroidViewModel(application) {
 
     // ==================== 应用数据 ====================
@@ -454,6 +457,7 @@ class MainViewModel(
         fromPullRefresh: Boolean = false,
         silent: Boolean = false
     ) {
+        if (shouldSkipListLoad(silent, operationState.isRunning.value)) return
         val userId = currentUserId.value
         loadJob?.cancel()
         // 先通知详情页重读快照，和概况刷新并行（loadList 里要查已装应用，很慢）
@@ -496,6 +500,7 @@ class MainViewModel(
 
                 val overviewResult = overviewDeferred.await()
                 overviewResult.onFailure { t ->
+                    if (shouldSkipListLoad(silent, operationState.isRunning.value)) return@onFailure
                     if (BackendErrors.stopsBatch(t)) {
                         AppLog.toastOnMain(
                             t.message ?: BackendErrors.REMOTE_INTERRUPTED_MESSAGE,
@@ -508,7 +513,7 @@ class MainViewModel(
                 // 概况读到了就说明仓库连得通：顺手把索引读进内存。恢复要按包内偏移随机
                 // 取块，必须先把**全部**索引读进来（实测 1.6 秒），否则那 1.6 秒就落在
                 // 「点了恢复、进度条动之前」。失败忽略 —— 真恢复时会自己读一遍，只是慢点。
-                if (overviewResult.isSuccess) {
+                if (overviewResult.isSuccess && !operationState.isRunning.value) {
                     viewModelScope.launch { runCatching { reader.warmUp() } }
                 }
                 val installedNames = installed.mapTo(HashSet()) { it.packageName }
@@ -724,6 +729,10 @@ class MainViewModel(
 
         /** 距上次加载不足这个时间就不再做前台刷新（进页面那一下的 ON_RESUME）。 */
         private const val FOREGROUND_SKIP_INTERVAL_MS = 1_000L
+
+        /** 任务进行中跳过静默刷新，避免抢远端带宽、误弹断连提示；首屏加载和下拉刷新不受限。 */
+        internal fun shouldSkipListLoad(silent: Boolean, operationRunning: Boolean): Boolean =
+            silent && operationRunning
     }
 
     /** 排序方式从配置读；读不到（旧版本存了别的名字）回落到按名称。 */
