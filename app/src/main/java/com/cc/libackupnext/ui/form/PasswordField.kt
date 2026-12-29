@@ -1,7 +1,7 @@
 package com.cc.libackupnext.ui.form
 
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Box
@@ -30,7 +30,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -39,7 +38,7 @@ import com.cc.libackupnext.ui.theme.fieldDisabledLabelColor
 import com.cc.libackupnext.ui.theme.fieldDisabledTextColor
 
 /**
- * 密码输入框：标题固定在框内上方不浮动，密文在下一行；按住右侧的小眼睛临时显示明文。
+ * 密码输入框：标题固定在框内上方不浮动，密文在下一行；点击右侧的小眼睛切换明文显示。
  */
 @Composable
 fun PasswordField(
@@ -106,19 +105,10 @@ fun PasswordField(
                     }
 
                     if (enabled) {
-                        // 按住显示、松开恢复，避免明文一直挂在屏幕上
                         Box(
                             modifier = Modifier
                                 .size(40.dp)
-                                .pointerInput(Unit) {
-                                    detectTapGestures(
-                                        onPress = {
-                                            visible = true
-                                            tryAwaitRelease()
-                                            visible = false
-                                        }
-                                    )
-                                },
+                                .clickable { visible = !visible },
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -127,7 +117,7 @@ fun PasswordField(
                                 } else {
                                     Icons.Default.Visibility
                                 },
-                                contentDescription = "按住显示密码",
+                                contentDescription = if (visible) "隐藏密码" else "显示密码",
                                 tint = colors.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp)
                             )
