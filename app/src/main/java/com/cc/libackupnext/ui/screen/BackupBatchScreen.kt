@@ -1444,7 +1444,8 @@ private fun BackupSelectRow(
                     if (showBackupTime && entry != null) {
                         RowTextLine(
                             text = AnnotatedString("备份于 ${formatShortDateTime(entry.time)}"),
-                            density = RowTextDensity.Compact
+                            density = RowTextDensity.Compact,
+                            maxLines = Int.MAX_VALUE
                         )
                         // 有备注就显示在时间下面，备注可能换行所以不限行数
                         entry.description?.takeIf { it.isNotBlank() }?.let { note ->
