@@ -7,32 +7,34 @@ plugins {
     alias(libs.plugins.hiddenApi)
 }
 
-// ==================== rustic 依赖版本 ====================
+// ==================== 命令行参数（-P 传入，本地与 CI 共用） ====================
 
-// 直接读 rust_bridge/rustic_bridge/Cargo.toml，编译期写进 BuildConfig，设置页用来展示
-val cargoTomlText = providers.fileContents(
+// 版本号：不传默认 1.0.0 / 1
+val appVersionName: String = providers.gradleProperty("versionName").orNull.orEmpty()
+    .ifEmpty { "1.0.0" }
+val appVersionCode: Int = providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: 1
+
+// ABI 列表（-Pabi=arm64-v8a 或 x86_64）：不传默认两个都编都打，传了只编只打单个
+val abi: List<String> = providers.gradleProperty("abi").orNull
+    ?.let { listOf(it) } ?: listOf("arm64-v8a", "x86_64")
+
+// ==================== rustic 依赖版本（设置页展示） ====================
+
+// 从 Cargo.toml 读出 crate 版本写进 BuildConfig
+val cargoTomlText: String = providers.fileContents(
     layout.projectDirectory.file("src/main/rust_bridge/rustic_bridge/Cargo.toml")
-).asText
+).asText.getOrElse("")
 
 fun cargoCrateVersion(text: String, crate: String): String {
-    val escaped = Regex.escape(crate)
-    // rustic_backend = { version = "0.7.0", default-features = false }
-    Regex("""(?m)^\s*$escaped\s*=\s*\{[^}]*?version\s*=\s*"([^"]+)"""")
-        .find(text)?.groupValues?.get(1)
-        ?.let { return it }
-    // rustic_core = "0.13.0"
-    Regex("""(?m)^\s*$escaped\s*=\s*"([^"]+)"""")
-        .find(text)?.groupValues?.get(1)
-        ?.let { return it }
-    return "unknown"
+    val key = Regex.escape(crate)
+    // 兼容两种写法：rustic_backend = { version = "0.7.0", ... } 和 rustic_core = "0.13.0"
+    val inlineTable = Regex("(?m)^\\s*$key\\s*=\\s*\\{[^}]*?version\\s*=\\s*\"([^\"]+)\"")
+    val plainString = Regex("(?m)^\\s*$key\\s*=\\s*\"([^\"]+)\"")
+    return (inlineTable.find(text) ?: plainString.find(text))?.groupValues?.get(1) ?: "unknown"
 }
 
-val rusticCoreVersion = cargoCrateVersion(cargoTomlText.getOrElse(""), "rustic_core")
-val rusticBackendVersion = cargoCrateVersion(cargoTomlText.getOrElse(""), "rustic_backend")
-
-// 更新检查要比对的版本号，和 versionName 同一个来源（CI 用 -PversionName 覆盖）
-val appVersionName = providers.gradleProperty("versionName").orNull
-    ?.takeIf { it.isNotBlank() } ?: "1.0.0"
+val rusticCoreVersion = cargoCrateVersion(cargoTomlText, "rustic_core")
+val rusticBackendVersion = cargoCrateVersion(cargoTomlText, "rustic_backend")
 
 android {
     namespace = "com.cc.libackupnext"
@@ -45,8 +47,7 @@ android {
         applicationId = "com.cc.libackupnext"
         minSdk = 31
         targetSdk = 37
-        // CI 用 -PversionName / -PversionCode 覆盖；本地不传就是 1 / 1.0
-        versionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: 1
+        versionCode = appVersionCode
         versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -66,9 +67,9 @@ android {
             }
         }
         release {
-            // 正式包只打 arm64-v8a
             ndk {
-                abiFilters += "arm64-v8a"
+                // 与原生库编译共用 abi：默认双 ABI，传 -Pabi 时只打单个（CI 用）
+                abiFilters += abi
             }
             // 只裁剪 + 优化，不混淆（混淆 androidx 会导致正式包启动闪退，见 proguard-rules.pro）
             isMinifyEnabled = true
@@ -79,19 +80,20 @@ android {
             )
         }
     }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
     buildFeatures {
         compose = true
         aidl = true
         buildConfig = true
     }
 
-    // 纯逻辑单测（Retention / OperationPlan / usecase）跑在 JVM 上，
-    // 它们间接调用的 android.util.Log 需要返回默认值而不是抛「not mocked」
     testOptions {
+        // 纯 JVM 单测间接调到 android.util.Log 时返回默认值，不抛「not mocked」
         unitTests.isReturnDefaultValues = true
     }
 
@@ -113,16 +115,33 @@ android {
 }
 
 dependencies {
+    // Compose UI
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)
-    implementation(libs.materialKolor)
+    implementation(libs.androidx.compose.material3.icons)
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.materialKolor)
+
+    // Lifecycle / ViewModel
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
+
+    // 序列化
+    implementation(platform(libs.kotlinx.serialization.bom))
+    implementation(libs.kotlinx.serialization.json)
+
+    // root 服务与隐藏 API
+    implementation(libs.libsu.core)
+    implementation(libs.libsu.service)
+    implementation(libs.hiddenApi.runtime)
+    compileOnly(project(":hidden-api"))
+
+    // 测试
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
@@ -130,20 +149,6 @@ dependencies {
     androidTestImplementation(libs.androidx.junit)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     debugImplementation(libs.androidx.compose.ui.tooling)
-
-    implementation(libs.androidx.lifecycle.viewmodel.compose)
-    implementation(libs.androidx.compose.material3.icons)
-
-    implementation(libs.libsu.core)
-    implementation(libs.libsu.service)
-
-
-    implementation(platform(libs.kotlinx.serialization.bom))
-    implementation(libs.kotlinx.serialization.json)
-
-    implementation(libs.hiddenApi.runtime)
-    compileOnly(project(":hidden-api"))
-
 }
 
 // ==================== rustic JNI 库 ====================
@@ -183,15 +188,9 @@ val cargoCmd: String = run {
     } ?: "cargo"
 }
 
-// 默认两个 ABI；打正式包可以 `-PrustAbis=arm64-v8a` 只编 v8a，省一半时间
-val rustAbis: List<String> = (providers.gradleProperty("rustAbis").orNull ?: "arm64-v8a,x86_64")
-    .split(",")
-    .map { it.trim() }
-    .filter { it.isNotEmpty() }
-
 val buildRust = tasks.register<Exec>("buildRust") {
     group = "build"
-    description = "编译 rustic_bridge / rclone_bridge 两个 JNI 库（默认 arm64-v8a + x86_64，可用 -PrustAbis 指定）"
+    description = "编译 rustic_bridge / rclone_bridge 两个 JNI 库（默认 arm64-v8a + x86_64，传 -Pabi 只编一个）"
 
     workingDir = rustDir.asFile
     ndkHome?.let { environment("ANDROID_NDK_HOME", it) }
@@ -204,7 +203,7 @@ val buildRust = tasks.register<Exec>("buildRust") {
         buildList {
             add(cargoCmd)
             add("ndk")
-            rustAbis.forEach {
+            abi.forEach {
                 add("-t")
                 add(it)
             }
@@ -342,16 +341,14 @@ val librcloneClangExt: String = if (librcloneHostTag == "windows-x86_64") ".cmd"
 fun librcloneTargetOf(abi: String): Pair<String, String> = when (abi) {
     "arm64-v8a" -> "arm64" to "aarch64-linux-android31-clang"
     "x86_64" -> "amd64" to "x86_64-linux-android31-clang"
-    else -> error("librclone 不支持的 ABI：$abi（rustAbis 只支持 arm64-v8a / x86_64）")
+    else -> error("librclone 不支持的 ABI：$abi（只支持 arm64-v8a / x86_64）")
 }
 
-// jniLibs 被 .gitignore 忽略，首次克隆后必须能自动重建，所以挂到 preBuild。
-// ABI 列表直接复用 rustAbis：debug 默认 arm64 + x86_64 两个，打正式包时用
-// 每个 ABI 一个 task，inputs/outputs 独立，改一个 ABI 不会触发另一个重编。
-val librcloneTasks = rustAbis.map { abi ->
-    val (goArch, clangPrefix) = librcloneTargetOf(abi)
-    val out = layout.projectDirectory.file("src/main/jniLibs/$abi/librclone.so")
-    val taskName = "buildLibrclone_${abi.replace('-', '_')}"
+// 每个 ABI 一个 task，inputs/outputs 独立，改一个 ABI 不会触发另一个重编
+val librcloneTasks = abi.map { targetAbi ->
+    val (goArch, clangPrefix) = librcloneTargetOf(targetAbi)
+    val out = layout.projectDirectory.file("src/main/jniLibs/$targetAbi/librclone.so")
+    val taskName = "buildLibrclone_${targetAbi.replace('-', '_')}"
     val clang = ndkHome?.let { ndk ->
         File(
             ndk,
@@ -364,7 +361,7 @@ val librcloneTasks = rustAbis.map { abi ->
 
     tasks.register<Exec>(taskName) {
         group = "build"
-        description = "编译 $abi 的 librclone.so（c-shared，webdav/sftp/smb + serve restic RC）"
+        description = "编译 $targetAbi 的 librclone.so（c-shared，webdav/sftp/smb + serve restic RC）"
 
         workingDir = librcloneSrcDir.asFile
         inputs.file(librcloneSrcDir.file("main.go"))
@@ -397,13 +394,14 @@ val librcloneTasks = rustAbis.map { abi ->
     }
 }
 
-/** 聚合任务：保留原来的任务名，外部脚本 / 文档不用改。 */
+/** 聚合任务：保留统一任务名，外部脚本 / 文档不用改。 */
 val buildLibrclone = tasks.register("buildLibrclone") {
     group = "build"
-    description = "编译 librclone.so（ABI：${rustAbis.joinToString()}）"
+    description = "编译 librclone.so（ABI：${abi.joinToString()}）"
     dependsOn(librcloneTasks)
 }
 
+// jniLibs 被 .gitignore 忽略，首次克隆后必须能自动重建，所以挂到 preBuild
 tasks.named("preBuild").configure {
     dependsOn(buildRust, buildLibrclone)
 }

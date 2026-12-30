@@ -72,18 +72,18 @@ cargo install cargo-ndk
 # debug 包（arm64 + x86_64，模拟器也能跑）
 ./gradlew :app:assembleDebug
 
-# 正式包（APK 只打 arm64-v8a）
-./gradlew :app:assembleRelease
+# 正式包（不传 -Pabi 默认打 arm64 + x86_64 全架构包；换 ABI 前先删 app/src/main/jniLibs 防缓存残留）
+./gradlew :app:assembleRelease -Pabi=arm64-v8a
 
-# 只编 arm64 的 native 库，编译时间减半
-./gradlew :app:assembleRelease -PrustAbis=arm64-v8a
+# 打 x86_64 正式包
+./gradlew :app:assembleRelease -Pabi=x86_64
 
 # 打版本号（默认 versionName=1.0.0 / versionCode=1）
 ./gradlew :app:assembleRelease -PversionName=1.2.3 -PversionCode=10203
 ```
 
 - `preBuild` 会自动跑 `buildRust`（`cargo ndk -P 30 -o jniLibs build --release --workspace`）和按 ABI 拆开的 `buildLibrclone_*`（`go build -buildmode=c-shared`）；`jniLibs/` 被 gitignore 忽略，首次克隆会自动重建，产物是 `librustic_bridge.so`、`librclone_bridge.so`、`librclone.so` 三个库。
-- `-PrustAbis` 默认 `arm64-v8a,x86_64`；debug 带 x86_64，release 的 `abiFilters` 只留 arm64-v8a。环境变量 `CARGO` / `GO` / `ANDROID_NDK_HOME` / `GOPROXY` 可覆盖工具路径。
+- ABI 由 `-Pabi` 控制：传了 `-Pabi=arm64-v8a` 或 `x86_64` 就只编并只打这一个 ABI；不传默认 `arm64-v8a,x86_64` 两个都编都打（全架构包）。CI 通过 matrix 分两次传 `-Pabi` 并行构建，Release 资产为 `LiBackupNext-<版本>-arm64.apk` 和 `LiBackupNext-<版本>-x86_64.apk`，App 内下载按 `Build.SUPPORTED_ABIS` 自动选对应架构。环境变量 `CARGO` / `GO` / `ANDROID_NDK_HOME` / `GOPROXY` 可覆盖工具路径。
 - `BuildConfig` 写入 `APP_VERSION`（更新检查用）以及从 Cargo.toml 读出的 `RUSTIC_CORE_VERSION` / `RUSTIC_BACKEND_VERSION`（设置页展示）。
 - `scripts/build-librclone.sh` 用于单独重编某个 ABI 排错，`scripts/dedupe-hardlinks.sh` 用于修复早期版本恢复时丢失的硬链接；`.github/workflows/release.yml` 打 tag 自动构建、签名并发 Release。
 - **体积优化**：release 用 fat LTO + `opt-level="s"` + `panic=abort` + strip，Go 侧 `-trimpath -ldflags="-s -w"`，rclone 只注册 `local/webdav/sftp/smb/ftp` 与 `serve restic`（29MB → 约 19MB）；APK 排除多余的 `.so` / `.h`，`useLegacyPackaging` 压缩 so 与 dex，资源裁剪但不混淆。

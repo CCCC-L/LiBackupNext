@@ -1,8 +1,10 @@
 package com.cc.libackupnext.service.update
 
+import android.os.Build
 import com.cc.libackupnext.BuildConfig
 import com.cc.libackupnext.data.ReleaseBlock
 import com.cc.libackupnext.data.ReleaseInfo
+import com.cc.libackupnext.data.json.GithubAssetDto
 import com.cc.libackupnext.data.json.GithubReleaseDto
 import com.cc.libackupnext.service.json.parseJson
 import com.cc.libackupnext.util.AppLinks
@@ -13,6 +15,26 @@ import java.net.URL
 
 // 仓库地址统一取自 AppLinks，关于页与更新检查不会出现两份
 private val LATEST_API = "https://api.github.com/repos/${AppLinks.GITHUB_REPO}/releases/latest"
+
+/** 按系统 ABI 决定包名后缀：x86_64 设备下 -x86_64.apk，其余（arm64 手机）下 -arm64.apk。 */
+internal fun preferredApkSuffix(supportedAbis: List<String>): String =
+    if ("x86_64" in supportedAbis) "-x86_64.apk" else "-arm64.apk"
+
+/**
+ * 从 release assets 里挑匹配架构的 APK 下载链接。
+ * 老 Release 只有一个不带架构后缀的 APK 时回退到任意 .apk；都没有时返回 null 交给调用方兜底。
+ */
+internal fun pickDownloadUrl(
+    assets: List<GithubAssetDto>,
+    supportedAbis: List<String>
+): String? {
+    val apks = assets.filter {
+        it.name.endsWith(".apk", ignoreCase = true) && it.downloadUrl.isNotBlank()
+    }
+    val suffix = preferredApkSuffix(supportedAbis)
+    return (apks.firstOrNull { it.name.endsWith(suffix, ignoreCase = true) } ?: apks.firstOrNull())
+        ?.downloadUrl
+}
 
 /**
  * 启动时查 GitHub 最新 Release。
@@ -50,10 +72,8 @@ object UpdateChecker {
                 ReleaseInfo(
                     version = tag,
                     notes = parseReleaseBody(release.body.orEmpty()),
-                    // release 里通常还挂着 .sha256，必须按 .apk 过滤
-                    downloadUrl = release.assets.firstOrNull {
-                        it.name.endsWith(".apk", ignoreCase = true)
-                    }?.downloadUrl?.takeIf { it.isNotBlank() }
+                    // release 里同时挂着两个架构的 APK 和 .sha256，按当前系统 ABI 选
+                    downloadUrl = pickDownloadUrl(release.assets, Build.SUPPORTED_ABIS.toList())
                         ?: release.htmlUrl.ifBlank { AppLinks.LATEST_RELEASE_URL }
                 )
             } finally {
