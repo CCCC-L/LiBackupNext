@@ -1,13 +1,12 @@
 package com.cc.libackupnext.service.gateway
 
+import com.cc.libackupnext.data.AppInfo
 import com.cc.libackupnext.data.BackupEntry
 import com.cc.libackupnext.data.BackupGroup
+import com.cc.libackupnext.data.BackupProgress
 import com.cc.libackupnext.data.BackupRequest
 import com.cc.libackupnext.data.BackupSnapshot
 import com.cc.libackupnext.data.SnapshotKind
-import com.cc.libackupnext.data.SnapshotOverride
-import com.cc.libackupnext.data.AppInfo
-import com.cc.libackupnext.data.BackupProgress
 
 /** 「删除全部」的结果：删掉的快照数 + 因锁定保留的**备份条数**。 */
 data class DeletionResult(
@@ -36,8 +35,8 @@ interface RepoWriter {
      * 备份一个应用：把请求原样交给 root 侧的 rustic。
      *
      * @param request 要备份什么（包名、勾选的类型、是否带图标等），由 usecase 组装
-     * @param overrides 覆盖备份时沿用旧快照的 label / tag / 备注，键是 rustic 的类型名
-     * @param deleteIds 新快照写成功后再删掉的旧快照 id
+     * @param deleteIds 覆盖的旧快照 id：非空时同类型新快照继承旧备注和原生快照时间，
+     *   并在新快照写成功后删掉这些旧快照；普通备份传空列表
      * @param batchId 批量备份的批次标识，同一批传同一个值（仓库只打开一次）
      * @param operationId 一次逻辑操作的标识，写进所有快照的 tag
      * @param iconAlreadyBackedUp 已知图标已在仓库里就传 true，省一次快照查询
@@ -46,7 +45,6 @@ interface RepoWriter {
      */
     suspend fun write(
         request: BackupRequest,
-        overrides: Map<String, SnapshotOverride> = emptyMap(),
         deleteIds: List<String> = emptyList(),
         batchId: String? = null,
         operationId: Long = System.currentTimeMillis(),

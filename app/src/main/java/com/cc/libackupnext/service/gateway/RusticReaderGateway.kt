@@ -1,20 +1,21 @@
 package com.cc.libackupnext.service.gateway
 
 import com.cc.libackupnext.data.AppBackupSummary
-import com.cc.libackupnext.data.prefs.RepoPrefs
+import com.cc.libackupnext.data.AppInfo
 import com.cc.libackupnext.data.BackupEntry
 import com.cc.libackupnext.data.BackupSnapshot
 import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.RepoOverview
 import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.SnapshotMeta
-import com.cc.libackupnext.data.kind
 import com.cc.libackupnext.data.json.ExportSnapshotRequest
+import com.cc.libackupnext.data.json.ListEntriesResponse
 import com.cc.libackupnext.data.json.ListSnapshotsRequest
 import com.cc.libackupnext.data.json.ListSnapshotsResponse
 import com.cc.libackupnext.data.json.OverviewResponse
+import com.cc.libackupnext.data.json.SnapshotDto
 import com.cc.libackupnext.data.json.SystemDataCountsResponse
-import com.cc.libackupnext.data.AppInfo
+import com.cc.libackupnext.data.prefs.RepoPrefs
 import com.cc.libackupnext.service.gateway.RusticSession.Companion.EMPTY_REQUEST
 import com.cc.libackupnext.service.gateway.RusticSession.Companion.TAG
 import com.cc.libackupnext.service.json.parseJson
@@ -114,17 +115,7 @@ internal class RusticReaderGateway(
                 )
             }
 
-            Result.success(response.snapshots.map { item ->
-                BackupSnapshot(
-                    id = item.id,
-                    label = item.label,
-                    tags = item.tags,
-                    time = item.time,
-                    size = item.size,
-                    description = item.description?.takeIf { it.isNotBlank() },
-                    locked = item.locked
-                )
-            })
+            Result.success(response.snapshots.map { it.toModel() })
         } catch (t: Throwable) {
             AppLog.e(TAG, "listSnapshots failed", t)
             Result.failure(t)
@@ -145,11 +136,42 @@ internal class RusticReaderGateway(
     override suspend fun loadEntries(
         packageName: String,
         appName: String
-    ): Result<List<BackupEntry>> = runCatching {
-        // 按包名查（rustic 侧按 label 前缀过滤），不再拉整个仓库的快照
-        listSnapshots(packageName)
-            .getOrThrow()
-            .toEntries(appName)
+    ): Result<List<BackupEntry>> = withContext(Dispatchers.IO) {
+        try {
+            // Rust 侧已经分好组、按原生快照时间排好序；这里只做字段映射，不再排序或分组
+            val key = MediaPath.normalize(packageName)
+            val request = ListSnapshotsRequest(packageName = key)
+            val response = session.remote.call(retryOnDeath = true) {
+                session.service().listEntries(request.toJsonText())
+            }.parseJson<ListEntriesResponse>()
+
+            if (!response.ok) {
+                return@withContext Result.failure(
+                    session.remote.error(
+                        failureOf(
+                            response.error,
+                            response.reason,
+                            "查询备份记录失败",
+                            response.path
+                        )
+                    )
+                )
+            }
+
+            Result.success(response.entries.map { entry ->
+                BackupEntry(
+                    title = appName,
+                    time = entry.time,
+                    description = entry.description?.takeIf { it.isNotBlank() },
+                    version = entry.version?.takeIf { it.isNotBlank() },
+                    userName = entry.userName?.takeIf { it.isNotBlank() },
+                    snapshots = entry.snapshots.map { it.toModel() }
+                )
+            })
+        } catch (t: Throwable) {
+            AppLog.e(TAG, "loadEntries failed", t)
+            Result.failure(t)
+        }
     }
 
     override suspend fun backupApps(
@@ -250,6 +272,16 @@ internal class RusticReaderGateway(
 
     // ==================== 内部 ====================
 
+    private fun SnapshotDto.toModel(): BackupSnapshot = BackupSnapshot(
+        id = id,
+        label = label,
+        tags = tags,
+        time = time,
+        size = size,
+        description = description?.takeIf { it.isNotBlank() },
+        locked = locked
+    )
+
     private fun buildSummaries(
         appNames: Map<String, String>,
         overview: List<RepoOverview>
@@ -269,23 +301,4 @@ internal class RusticReaderGateway(
             hasIcon = item.hasIcon
         )
     }.sortedByDescending { it.latest.time }
-
-    /** 快照 -> 备份行：去掉 icon，同一次备份（时间戳相同）的合成一行。 */
-    private fun List<BackupSnapshot>.toEntries(appName: String): List<BackupEntry> =
-        asSequence()
-            .filterNot { it.kind() == SnapshotKind.ICON }
-            .groupBy { SnapshotMeta.timestamp(it.tags) ?: it.time }
-            .map { (time, group) ->
-                val version = group.firstNotNullOfOrNull { SnapshotMeta.version(it.tags) }
-                BackupEntry(
-                    title = appName,
-                    time = time,
-                    description = group.firstNotNullOfOrNull { it.description },
-                    version = version,
-                    userName = group.firstNotNullOfOrNull { SnapshotMeta.userName(it.tags) },
-                    snapshots = group
-                )
-            }
-            .sortedByDescending { it.time }
-            .toList()
 }

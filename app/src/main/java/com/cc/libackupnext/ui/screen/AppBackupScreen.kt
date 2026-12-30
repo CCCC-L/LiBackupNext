@@ -477,7 +477,10 @@ fun AppBackupScreen(
         runBackup(groups)
     }
 
-    /** 覆盖备份：沿用旧快照的 label / tag / 备注，成功后删掉旧快照。 */
+    /**
+     * 覆盖备份：只沿用旧快照的备注和原生快照时间（行留在原位置），
+     * label / tag 用新值，成功后删掉旧快照。
+     */
     fun overwriteSelected(entry: BackupEntry) {
         val groups = managingKinds
         if (entry.selectedSnapshots(groups).isEmpty()) {
@@ -803,7 +806,8 @@ fun AppBackupScreen(
                             kind = target,
                             app = displayApp.copy(isFrozen = isFrozen),
                             isUninstalled = isUninstalled,
-                            latestVersion = entries.firstOrNull()?.version,
+                            // 行序按原生快照时间排，tag 时间最新的行不一定是第一行
+                            latestVersion = entries.maxByOrNull { it.time }?.version,
                             onAction = { perform(it) },
                             onBackup = { showBackupOptions = true },
                             subtitle = if (target.isFixed) {

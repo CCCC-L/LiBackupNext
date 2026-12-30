@@ -7,7 +7,6 @@ import com.cc.libackupnext.data.BackupProgress
 import com.cc.libackupnext.data.BackupRequest
 import com.cc.libackupnext.data.BackupSnapshot
 import com.cc.libackupnext.data.SnapshotKind
-import com.cc.libackupnext.data.SnapshotOverride
 import com.cc.libackupnext.data.UserAccount
 import com.cc.libackupnext.data.dirAppInfo
 import com.cc.libackupnext.data.prefs.RestorePrefs
@@ -70,7 +69,6 @@ class RestoreUseCaseTest {
 
         override suspend fun write(
             request: BackupRequest,
-            overrides: Map<String, SnapshotOverride>,
             deleteIds: List<String>,
             batchId: String?,
             operationId: Long,

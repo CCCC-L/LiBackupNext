@@ -59,6 +59,15 @@ interface IRusticService {
    * @return JSON：{ok, snapshots:[{id,label,tags,time,description}], error}
    */
   String listSnapshots(String request);
+
+  /**
+   * 详情页专用的备份行列表：Rust 侧已按 tag 时间分组、按原生快照时间排好序（覆盖行留在原位置）。
+   *
+   * @param request JSON：{package_name}
+   * @return JSON：{ok, entries:[{time,version,user_name,description,snapshots:[...]}], error}
+   */
+  String listEntries(String request);
+
   /** 每个包的备份概况（次数 + 最近一次备份），响应大小只跟应用数量有关。 */
   String overview(String request);
   /** 清理「备份已删光、图标快照还留着」的孤儿图标，返回清理数量。 */

@@ -9,7 +9,6 @@ import com.cc.libackupnext.data.BackupRequest
 import com.cc.libackupnext.data.BackupTarget
 import com.cc.libackupnext.data.Retention
 import com.cc.libackupnext.data.SnapshotKind
-import com.cc.libackupnext.data.SnapshotOverride
 import com.cc.libackupnext.data.kind
 import com.cc.libackupnext.data.AppInfo
 import com.cc.libackupnext.service.gateway.DeviceGateway
@@ -56,7 +55,8 @@ interface BackupUseCase {
     ): Result<Int>
 
     /**
-     * 覆盖备份：沿用旧快照的 label / tag / 备注，新的写成功了再删掉旧的。
+     * 覆盖备份：只沿用旧快照的备注和原生 `SnapshotFile.time`（行留在原位置），
+     * label / tag（应用名、版本、用户名、时间戳）用新值，新的写成功了再删掉旧的。
      *
      * @param batchId 批量覆盖的批次标识，传了就由调用方在整批结束后统一导出自身安装包
      */
@@ -146,11 +146,6 @@ internal class DefaultBackupUseCase(
             return Result.failure(IllegalStateException("已锁定的备份不能覆盖，请先解锁"))
         }
 
-        val overrides = selected.mapNotNull { snapshot ->
-            snapshot.kind()?.let {
-                it.key to SnapshotOverride(snapshot.label, snapshot.tags, snapshot.description)
-            }
-        }.toMap()
         // user_de / permissions 快照由 user 这一步产生，备份请求里按 user 传
         val groupsToBackup = selected.mapNotNull { it.kind() }.mapNotNull { kind ->
             BackupGroup.entries.firstOrNull { kind in it.kinds }
@@ -159,7 +154,6 @@ internal class DefaultBackupUseCase(
         val result = withAppPaused(app) {
             writer.write(
                 request = request(app, groupsToBackup),
-                overrides = overrides,
                 deleteIds = selected.map { it.id },
                 onProgress = onProgress,
                 batchId = batchId,

@@ -27,7 +27,7 @@ interface RepoReader {
      */
     suspend fun repoOverview(): Result<List<RepoOverview>>
 
-    /** 某个包的备份行（按备份时间分组，最新的在前）。 */
+    /** 某个包的备份行（Rust 侧已按 tag 时间分组、按原生快照时间排好序，覆盖行留在原位置）。 */
     suspend fun loadEntries(packageName: String, appName: String): Result<List<BackupEntry>>
 
     /**

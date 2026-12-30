@@ -89,6 +89,9 @@ object RusticServer {
      */
     private external fun nativeListSnapshots(buffer: ByteBuffer): Int
 
+    /** 详情页的备份行：Rust 侧分好组并按原生快照时间排好序。 */
+    private external fun nativeListEntries(buffer: ByteBuffer): Int
+
     /** 每个包的备份概况，响应只带最近一次备份的快照。 */
     private external fun nativeOverview(buffer: ByteBuffer): Int
 
@@ -311,6 +314,9 @@ object RusticServer {
 
         override fun listSnapshots(request: String): String =
             runQuery(request, ::nativeListSnapshots, "列出快照失败")
+
+        override fun listEntries(request: String): String =
+            runQuery(request, ::nativeListEntries, "列出备份记录失败")
 
         override fun overview(request: String): String =
             runQuery(request, ::nativeOverview, "读取备份概况失败")

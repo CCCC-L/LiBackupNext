@@ -129,14 +129,8 @@ data class BackupOptions(
      * null 表示「全备」，老客户端不带这个字段时行为不变。
      */
     val kinds: List<String>? = null,
-    val overrides: Map<String, SnapshotOverrideDto>? = null
-)
-
-@Serializable
-data class SnapshotOverrideDto(
-    val label: String = "",
-    val tags: String = "",
-    val description: String? = null
+    /** 覆盖备份时沿用旧快照备注和原生快照时间的旧快照 id 列表；label / tag 全用新值。 */
+    val inheritFrom: List<String>? = null
 )
 
 /** 主进程发给 root 的恢复请求（root 侧自己消费，不直接透传给 Rust）。 */
@@ -159,7 +153,9 @@ data class RestoreKindItem(val kind: String, val id: String)
 data class RusticBackupRequest(
     val items: List<BackupItemDto>,
     val excludes: List<String> = emptyList(),
-    val batch: String? = null
+    val batch: String? = null,
+    /** 覆盖备份时各 item 按类型配对继承备注和原生快照时间的旧快照 id 列表。 */
+    @SerialName("inherit_from") val inheritFrom: List<String> = emptyList()
 )
 
 @Serializable
@@ -170,7 +166,6 @@ data class BackupItemDto(
     val sources: List<String>,
     @SerialName("as_path") val asPath: String? = null,
     @SerialName("skip_reason") val skipReason: String? = null,
-    val description: String? = null,
     val parent: String? = null,
     val excludes: List<String> = emptyList(),
     /**
@@ -222,6 +217,26 @@ data class SnapshotDto(
 data class ListSnapshotsResponse(
     val ok: Boolean = false,
     val snapshots: List<SnapshotDto> = emptyList(),
+    val error: String? = null,
+    val reason: String? = null,
+    val path: String? = null
+)
+
+/** Rust 的 EntryInfo：Rust 侧已分好组、按原生快照时间排好序的一行。 */
+@Serializable
+data class EntryInfoDto(
+    /** tag 里的时间戳（行显示与查找用的键） */
+    val time: Long = 0,
+    val version: String? = null,
+    @SerialName("user_name") val userName: String? = null,
+    val description: String? = null,
+    val snapshots: List<SnapshotDto> = emptyList()
+)
+
+@Serializable
+data class ListEntriesResponse(
+    val ok: Boolean = false,
+    val entries: List<EntryInfoDto> = emptyList(),
     val error: String? = null,
     val reason: String? = null,
     val path: String? = null

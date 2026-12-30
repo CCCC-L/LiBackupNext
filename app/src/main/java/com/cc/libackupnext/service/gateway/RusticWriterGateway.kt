@@ -11,7 +11,6 @@ import com.cc.libackupnext.data.BackupTarget
 import com.cc.libackupnext.data.PruneStage
 import com.cc.libackupnext.data.Retention
 import com.cc.libackupnext.data.SnapshotKind
-import com.cc.libackupnext.data.SnapshotOverride
 import com.cc.libackupnext.data.json.BackupOptions
 import com.cc.libackupnext.data.json.CleanupResponse
 import com.cc.libackupnext.data.json.DeleteSnapshotsRequest
@@ -20,7 +19,6 @@ import com.cc.libackupnext.data.json.EstimateResponse
 import com.cc.libackupnext.data.json.RestoreKindItem
 import com.cc.libackupnext.data.json.RestoreSnapshotsRequest
 import com.cc.libackupnext.data.json.SetSnapshotLockRequest
-import com.cc.libackupnext.data.json.SnapshotOverrideDto
 import com.cc.libackupnext.data.json.UpdateDescriptionRequest
 import com.cc.libackupnext.data.kind
 import com.cc.libackupnext.data.prefs.BackupPrefs
@@ -39,8 +37,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 仓库的写入实现。
@@ -90,7 +88,6 @@ internal class RusticWriterGateway(
 
     override suspend fun write(
         request: BackupRequest,
-        overrides: Map<String, SnapshotOverride>,
         deleteIds: List<String>,
         batchId: String?,
         operationId: Long,
@@ -144,13 +141,8 @@ internal class RusticWriterGateway(
                 parents = parentIds?.takeIf { it.isNotEmpty() }?.mapKeys { it.key.key },
                 // 同批次的多个应用共用一次「打开仓库 + 读索引」
                 batch = batchId?.takeIf { it.isNotBlank() },
-                overrides = overrides.takeIf { it.isNotEmpty() }?.mapValues { (_, override) ->
-                    SnapshotOverrideDto(
-                        label = override.label,
-                        tags = override.tags,
-                        description = override.description
-                    )
-                }
+                // 覆盖时沿用备注 / 原生时间与删旧用同一批 id
+                inheritFrom = deleteIds.takeIf { it.isNotEmpty() }
             )
 
             val reply = session.remote.call {

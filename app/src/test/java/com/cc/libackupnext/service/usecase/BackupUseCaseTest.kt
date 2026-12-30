@@ -10,14 +10,16 @@ import com.cc.libackupnext.data.BackupSnapshot
 import com.cc.libackupnext.data.RepoOverview
 import com.cc.libackupnext.data.SavedRepo
 import com.cc.libackupnext.data.SnapshotKind
-import com.cc.libackupnext.data.SnapshotOverride
 import com.cc.libackupnext.data.UserAccount
+import com.cc.libackupnext.data.json.BackupOptions
+import com.cc.libackupnext.data.json.RusticBackupRequest
 import com.cc.libackupnext.data.prefs.BackupPrefs
 import com.cc.libackupnext.data.prefs.RepoDisplay
 import com.cc.libackupnext.service.gateway.DeviceGateway
 import com.cc.libackupnext.service.gateway.RepoReader
 import com.cc.libackupnext.service.gateway.DeletionResult
 import com.cc.libackupnext.service.gateway.RepoWriter
+import com.cc.libackupnext.service.json.toJsonText
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -127,12 +129,14 @@ class BackupUseCaseTest {
         var exported = false
         var deletedIds: List<String> = emptyList()
         var lastBatchId: String? = null
+        var lastRequest: BackupRequest? = null
+        var lastOperationId: Long = 0
+        var lastDeleteIds: List<String> = emptyList()
 
         var onWrite: (() -> Unit)? = null
 
         override suspend fun write(
             request: BackupRequest,
-            overrides: Map<String, SnapshotOverride>,
             deleteIds: List<String>,
             batchId: String?,
             operationId: Long,
@@ -143,6 +147,9 @@ class BackupUseCaseTest {
             onWrite?.invoke()
             writeCount++
             lastBatchId = batchId
+            lastRequest = request
+            lastOperationId = operationId
+            lastDeleteIds = deleteIds
             return writeResult
         }
 
@@ -409,6 +416,60 @@ class BackupUseCaseTest {
         assertTrue(result.isFailure)
         // 必须先拦：等 Rust 跳过删旧快照，仓库里会留下两份同 stamp 的快照
         assertEquals("锁定后不能覆盖", 0, writer.writeCount)
+    }
+
+    @Test
+    fun `覆盖备份只沿用备注和原生快照时间，应用名版本用户时间戳全用新值`() = runBlocking {
+        val writer = FakeWriter()
+        val entry = BackupEntry(
+            title = "旧名字",
+            time = 1_000L,
+            snapshots = listOf(
+                BackupSnapshot(
+                    id = "apk-old",
+                    label = "com.test:apk",
+                    tags = "旧名字|0.9.0|旧用户|1000",
+                    time = 1_000L,
+                    description = "这条备注留着"
+                ),
+                BackupSnapshot(
+                    id = "user-old",
+                    label = "com.test:user",
+                    tags = "旧名字|0.9.0|旧用户|1000",
+                    time = 1_000L,
+                    description = null
+                )
+            )
+        )
+        val newApp = app().copy(name = "新名字", version = "2.0.0", userId = 10)
+
+        val result = useCase(writer = writer).overwrite(
+            app = newApp,
+            entry = entry,
+            groups = setOf(BackupGroup.APK, BackupGroup.USER),
+            operationId = 9_999_999L
+        )
+
+        assertTrue(result.isSuccess)
+        assertEquals(listOf("apk-old", "user-old"), writer.lastDeleteIds)
+        assertEquals(9_999_999L, writer.lastOperationId)
+        val req = writer.lastRequest!!
+        assertEquals("新名字", req.appName)
+        assertEquals("2.0.0", req.version)
+        assertEquals(10, req.userId)
+
+        // 覆盖只传旧快照 id 列表（同一份 deleteIds）：备注和原生时间由 Rust 按类型配对继承，
+        // 请求里不带备注原文和旧 label / tag
+        val json = BackupOptions(inheritFrom = writer.lastDeleteIds).toJsonText()
+        assertTrue(json.contains("\"inheritFrom\":[\"apk-old\",\"user-old\"]"))
+        val rootJson = RusticBackupRequest(
+            items = emptyList(),
+            inheritFrom = writer.lastDeleteIds
+        ).toJsonText()
+        assertTrue(rootJson.contains("\"inherit_from\":[\"apk-old\",\"user-old\"]"))
+        assertFalse(rootJson.contains("这条备注留着"))
+        assertFalse(rootJson.contains("description"))
+        assertFalse(rootJson.contains("tags"))
     }
 
     // ==================== 暂停恢复凭据与并发保护 ====================

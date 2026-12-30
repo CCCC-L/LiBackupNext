@@ -299,6 +299,9 @@ struct BackupRequest {
     /// 563ms 的 scrypt + 读索引）；换批次 / 不传就重新打开。
     #[serde(default)]
     batch: Option<String>,
+    /// 覆盖备份时要继承备注和原生 `SnapshotFile.time` 的旧快照 id 列表；各 item 按类型配对，空列表为普通备份。
+    #[serde(default)]
+    inherit_from: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -314,9 +317,6 @@ struct BackupItem {
     /// 客户端预判「没有可备份内容」时给出的说明
     #[serde(default)]
     skip_reason: Option<String>,
-    /// 快照备注
-    #[serde(default)]
-    description: Option<String>,
     /// 上一次同类快照的 id，作为 parent 做增量备份。
     /// 不传的话 rustic 会调 `SnapshotFile::latest()`，也就是**把仓库里所有快照列一遍**
     /// 才能挑出 parent —— 每个应用每种类型各一次，批量备份时这是很大一笔开销。
@@ -405,6 +405,32 @@ struct SnapshotInfo {
     description: Option<String>,
     /// 带 `delete: never`：任何删除路径都删不掉
     locked: bool,
+}
+
+impl SnapshotInfo {
+    fn from_cached(snap: &CachedSnapshot) -> Self {
+        Self {
+            id: snap.id.to_string(),
+            label: snap.label.clone(),
+            tags: snap.tags.clone(),
+            time: backup_stamp(snap),
+            size: snap.size,
+            description: snap.description.clone(),
+            locked: snap.locked,
+        }
+    }
+}
+
+/// label 是否属于请求的包名（空包名匹配全部）：应用按 `<包名>:` 前缀，目录按 `<路径>:dir` 精确匹配。
+fn matches_package(label: &str, package_name: &str) -> bool {
+    if package_name.is_empty() {
+        return true;
+    }
+    if package_name.starts_with('/') {
+        label == format!("{package_name}:dir")
+    } else {
+        label.starts_with(&format!("{package_name}:"))
+    }
 }
 
 /// 锁就是 rustic 自己的 remove-protection 标记，不是另加的字段。
@@ -1016,16 +1042,6 @@ fn handle_list(ptr: *mut u8, capacity: usize) -> jint {
 fn list_snapshots(request: &ListRequest) -> Result<Vec<SnapshotInfo>, Failure> {
     let all_snapshots = load_all_snapshots()?;
 
-    // 应用：label 形如 `<包名>:<类型>`，按前缀过滤（纯查找，不做语义处理）
-    // 目录：label 形如 `<绝对路径>:dir`，整条精确匹配（避免 /a/DCIM 命中 /a/DCIM2）
-    let prefix = format!("{}:", request.package_name);
-    let dir_label = if request.package_name.starts_with('/') {
-        Some(format!("{}:dir", request.package_name))
-    } else {
-        None
-    };
-    let filter_by_package = !request.package_name.is_empty();
-
     // 列表页的 SnapshotFile 里就有 `tree`，顺手存进 [SNAPSHOT_TREES]：不存的话点恢复时
     // [resolve_trees] 会把同一批快照文件再读一遍（实测 546 ms）。
     let mut trees: Vec<(String, TreeId)> = Vec::new();
@@ -1034,23 +1050,11 @@ fn list_snapshots(request: &ListRequest) -> Result<Vec<SnapshotInfo>, Failure> {
     // 不再让 rustic 每次去读一遍全部快照文件
     let mut snapshots: Vec<SnapshotInfo> = all_snapshots
         .iter()
-        .filter(|snap| match &dir_label {
-            Some(label) => snap.label == *label,
-            None => !filter_by_package || snap.label.starts_with(&prefix),
-        })
+        .filter(|snap| matches_package(&snap.label, &request.package_name))
         .map(|snap| {
-            let id = snap.id.to_string();
             // 收集发生在 truncate 之前：老快照也要能命中，用户恢复的未必是最新那条
-            trees.push((id.clone(), snap.tree));
-            SnapshotInfo {
-                id,
-                label: snap.label.clone(),
-                tags: snap.tags.clone(),
-                time: backup_stamp(snap),
-                size: snap.size,
-                description: snap.description.clone(),
-                locked: snap.locked,
-            }
+            trees.push((snap.id.to_string(), snap.tree));
+            SnapshotInfo::from_cached(snap)
         })
         .collect();
 
@@ -1062,7 +1066,7 @@ fn list_snapshots(request: &ListRequest) -> Result<Vec<SnapshotInfo>, Failure> {
     // 新的在前。全量列表要够长，否则备份次数多了会把老快照截掉，
     // 备份数统计和「删除全部」都会不准；按包名查只需要很少几条。
     // 512KB 响应区约能放 2600 条（一条约 200 字节）。
-    let limit = if filter_by_package { 500 } else { 2000 };
+    let limit = if request.package_name.is_empty() { 2000 } else { 500 };
     snapshots.sort_by(|a, b| b.time.cmp(&a.time));
     snapshots.truncate(limit);
 
@@ -2822,9 +2826,10 @@ fn open_repo_cached() -> Result<Arc<Repository<rustic_core::OpenStatus>>, Failur
 
 /// 缓存里只留 UI 真用到的字段。
 ///
-/// 完整 [SnapshotFile] 里还带着 25 项的 summary、带时区的 Zoned 时间、paths/hostname/
-/// username 等，UI 一个都不用；时间戳本来就在 tag 里，不用单独留。572 条放完整结构
-/// 实测多占约 2 MB。这里压成一条扁结构，tags 直接拼成字符串（不再留 BTreeSet）。
+/// 完整 [SnapshotFile] 里还带着 25 项的 summary、paths/hostname/username 等，
+/// UI 一个都不用；除了 tag 时间戳外只保留原生 `SnapshotFile.time`（毫秒，i64），
+/// 供覆盖备份继承和详情页行排序用。572 条放完整结构实测多占约 2 MB。这里压成
+/// 一条扁结构，tags 直接拼成字符串（不再留 BTreeSet）。
 #[derive(Clone)]
 struct CachedSnapshot {
     id: SnapshotId,
@@ -2836,6 +2841,8 @@ struct CachedSnapshot {
     /// 带 `delete: never`：任何删除路径都删不掉
     locked: bool,
     tree: TreeId,
+    /// 原生 `SnapshotFile.time`（毫秒）
+    time_ms: i64,
 }
 
 impl CachedSnapshot {
@@ -2852,6 +2859,7 @@ impl CachedSnapshot {
             description: snapshot.description.clone(),
             locked: is_locked(snapshot),
             tree: snapshot.tree,
+            time_ms: snapshot.time.timestamp().as_millisecond(),
         }
     }
 }
@@ -2983,6 +2991,20 @@ fn find_by_prefix<'a>(all: &'a [CachedSnapshot], short: &str) -> Option<&'a Cach
         (Some(snap), None) => Some(snap),
         _ => None,
     }
+}
+
+/// 从本次覆盖的旧快照集合里找同类型的那条：label 形如 `包名:类型`，类型在最后一个冒号后。
+/// icon 不参与覆盖继承。
+fn find_inherit_source<'a>(
+    stage: &str,
+    old_snapshots: &[&'a CachedSnapshot],
+) -> Option<&'a CachedSnapshot> {
+    if stage == "icon" {
+        return None;
+    }
+    old_snapshots.iter().copied().find(|snap| {
+        snap.label.rsplit_once(':').map(|(_, kind)| kind) == Some(stage)
+    })
 }
 
 /// 请求里的快照 id 是列表返回的 8 位短 id（`Id` 的 Display 只取前 8 位）。
@@ -3498,6 +3520,177 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
             }
         }
     })
+}
+
+// ==================== 详情页备份行（Rust 侧分好组、排好序） ====================
+
+/// 详情页里的一行：同一次备份（tag 时间戳相同）的非图标快照合成一行。
+///
+/// 排序在 Rust 侧按组内最大的原生 `SnapshotFile.time` 完成，Kotlin / UI 拿到直接显示。
+#[derive(Serialize, Clone)]
+struct EntryInfo {
+    /// tag 里的时间戳：作为行的标识和显示时间（行的位置另看原生快照时间）
+    time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    snapshots: Vec<SnapshotInfo>,
+}
+
+#[derive(Serialize)]
+struct ListEntriesResponse {
+    ok: bool,
+    entries: Vec<EntryInfo>,
+    #[serde(flatten)]
+    err: WireError,
+}
+
+impl ListEntriesResponse {
+    fn ok(entries: Vec<EntryInfo>) -> Self {
+        Self {
+            ok: true,
+            entries,
+            err: WireError::none(),
+        }
+    }
+
+    fn err(failure: impl Into<Failure>) -> Self {
+        Self {
+            ok: false,
+            entries: Vec::new(),
+            err: failure.into().into(),
+        }
+    }
+}
+
+/// 从 `应用名|版本|用户名|时间戳` 里取第 index 段（与 Kotlin 的 `SnapshotMeta` 规则一致）。
+fn tag_field(tags: &str, index: usize) -> Option<String> {
+    let tag = tags.split(',').find(|tag| tag.contains('|'))?;
+    let value = tag.split('|').nth(index)?;
+    if value.trim().is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+/// 把已过滤（按包名、非图标）的快照分组成行，按组内最大原生快照时间降序排列。
+fn build_entry_rows<'a>(snapshots: impl Iterator<Item = &'a CachedSnapshot>) -> Vec<EntryInfo> {
+    let mut by_stamp: BTreeMap<i64, Vec<&CachedSnapshot>> = BTreeMap::new();
+    for snapshot in snapshots {
+        by_stamp
+            .entry(backup_stamp(snapshot))
+            .or_default()
+            .push(snapshot);
+    }
+
+    let mut rows: Vec<(i64, EntryInfo)> = by_stamp
+        .into_iter()
+        .map(|(stamp, group)| {
+            // 行位置看原生 SnapshotFile.time：覆盖时继承旧值，所以留在原位
+            let sort_time = group.iter().map(|s| s.time_ms).max().unwrap_or(0);
+            let version = group.iter().find_map(|s| tag_field(&s.tags, 1));
+            let user_name = group.iter().find_map(|s| tag_field(&s.tags, 2));
+            let description = group
+                .iter()
+                .filter_map(|s| s.description.as_deref())
+                .find(|d| !d.trim().is_empty())
+                .map(str::to_owned);
+            let items = group
+                .iter()
+                .map(|snap| SnapshotInfo::from_cached(snap))
+                .collect();
+            (
+                sort_time,
+                EntryInfo {
+                    time: stamp,
+                    version,
+                    user_name,
+                    description,
+                    snapshots: items,
+                },
+            )
+        })
+        .collect();
+
+    // 原生快照时间相同时退回 tag 时间戳降序（同一次备份内各 item 的 time_ms 只差几毫秒）
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.time.cmp(&a.1.time)));
+    rows.into_iter().map(|(_, entry)| entry).collect()
+}
+
+fn list_entries(request: &ListRequest) -> Result<Vec<EntryInfo>, Failure> {
+    let all_snapshots = load_all_snapshots()?;
+
+    let matched: Vec<&CachedSnapshot> = all_snapshots
+        .iter()
+        .filter(|snap| matches_package(&snap.label, &request.package_name))
+        // 图标既不算一次备份，也不参与恢复（只经 exportSnapshot 单独导出），不进备份行
+        .filter(|snap| {
+            snap.label
+                .rsplit_once(':')
+                .map_or(true, |(_, kind)| kind != "icon")
+        })
+        .collect();
+
+    Ok(build_entry_rows(matched.into_iter()))
+}
+
+fn handle_list_entries(ptr: *mut u8, capacity: usize) -> jint {
+    let request: ListRequest = match read_request(ptr, capacity) {
+        Ok(request) => request,
+        Err(message) => {
+            write_json(ptr, capacity, &ListEntriesResponse::err(message));
+            return 1;
+        }
+    };
+
+    match list_entries(&request) {
+        Ok(mut entries) => {
+            // 按实际容量裁剪：备注可能很长；丢末尾（最老的行），不拆断单行
+            loop {
+                let response = ListEntriesResponse::ok(entries.clone());
+
+                match serde_json::to_vec(&response) {
+                    Ok(json) if json.len() + 4 <= capacity => {
+                        write_frame_at(ptr, capacity, 0, &json);
+                        break;
+                    }
+                    Ok(_) if entries.is_empty() => {
+                        write_json(ptr, capacity, &ListEntriesResponse::ok(Vec::new()));
+                        break;
+                    }
+                    Ok(_) => {
+                        entries.pop();
+                    }
+                    Err(_) => {
+                        write_json(ptr, capacity, &ListEntriesResponse::err("序列化备份记录失败"));
+                        break;
+                    }
+                }
+            }
+            0
+        }
+        Err(failure) => {
+            write_json(ptr, capacity, &ListEntriesResponse::err(failure));
+            1
+        }
+    }
+}
+
+/// `RusticServer.nativeListEntries(buffer: ByteBuffer): Int`
+///
+/// 请求：`{"package_name":"包名"}`
+/// 响应：`{"ok":true,"entries":[{"time","version","user_name","description","snapshots":[...]}]}`
+#[no_mangle]
+pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeListEntries<'local>(
+    env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    buffer: JByteBuffer<'local>,
+) -> jint {
+    run_simple(env, buffer, handle_list_entries)
 }
 
 /// `RusticServer.nativeUpdateDescription(buffer: ByteBuffer): Int`
@@ -5232,6 +5425,24 @@ fn backup_items(
     repository: &Repository<rustic_core::IndexedIdsStatus>,
     progress: Arc<ProgressCtx>,
 ) -> Result<Vec<SnapshotFile>, Failure> {
+    // 覆盖备份只带一串旧快照 id（inherit_from）：先解析出这批旧快照，各 item 再按类型配对。
+    // 普通备份 inherit_from 为空，不读快照缓存列表。
+    let all_snapshots = if request.inherit_from.is_empty() {
+        None
+    } else {
+        Some(load_all_snapshots()?)
+    };
+    let mut old_snapshots: Vec<&CachedSnapshot> = Vec::new();
+    if let Some(all) = all_snapshots.as_ref() {
+        for id in &request.inherit_from {
+            if let Some(snap) = find_by_prefix(all, id) {
+                if !old_snapshots.iter().any(|s| s.id == snap.id) {
+                    old_snapshots.push(snap);
+                }
+            }
+        }
+    }
+
     let mut saved = Vec::new();
     for item in &request.items {
         progress.emit(&item.stage, "running");
@@ -5262,7 +5473,20 @@ fn backup_items(
                 .map_err(|e| format!("标签格式不合法（{tags}）：{e}"))?];
         }
 
-        snapshot_options.description.clone_from(&item.description);
+        // 覆盖备份沿用同类型旧快照的非空备注和原生时间：行按 SnapshotFile.time 排就能留在原位置，
+        // label / tag 用上面已设的新值。普通备份 old_snapshots 为空，备注留空、时间取当前时间。
+        if let Some(old) = find_inherit_source(&item.stage, &old_snapshots) {
+            snapshot_options.description = old
+                .description
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+                .map(str::to_owned);
+            if old.time_ms > 0 {
+                if let Ok(ts) = jiff::Timestamp::from_millisecond(old.time_ms) {
+                    snapshot_options.time = Some(ts.to_zoned(jiff::tz::TimeZone::system()));
+                }
+            }
+        }
 
         let snapshot = SnapshotFile::from_options(&snapshot_options)?;
 
@@ -6022,8 +6246,9 @@ mod tests {
         backup_repo, cancelled_error, cancelled_error_marked, classify_http_status,
         clear_active_progress, describe_error, init_repo, object_path, progress_slots,
         read_frame_at, repo_layout, set_active_progress, set_current_stage, set_repo,
-        BackupItem, BackupRequest, Budget, BytesProgress, ErrorReportingBackend, Failure,
-        ProgressCtx, Reason, ReportScope, RetryPolicy, WireError,
+        build_entry_rows, BackupItem, BackupRequest, Budget, BytesProgress, CachedSnapshot,
+        ErrorReportingBackend, Failure, ProgressCtx, Reason, ReportScope, RetryPolicy, SnapshotId,
+        TreeId, WireError,
     };
     use bytes::Bytes;
     use rustic_core::{BytesList, FileType, Id, ReadBackend, RusticProgress, WriteBackend};
@@ -6033,6 +6258,81 @@ mod tests {
     /// 8 字节对齐的槽区（真机上来自 mmap，页对齐）。
     fn test_region() -> Vec<u64> {
         vec![0u64; progress_slots::REGION_SIZE.div_ceil(8)]
+    }
+
+    fn cached_for_entry(
+        label: &str,
+        tags: &str,
+        time_ms: i64,
+        description: Option<&str>,
+    ) -> CachedSnapshot {
+        CachedSnapshot {
+            id: SnapshotId::default(),
+            label: label.to_string(),
+            tags: tags.to_string(),
+            size: 1,
+            description: description.map(str::to_string),
+            locked: false,
+            tree: TreeId::default(),
+            time_ms,
+        }
+    }
+
+    #[test]
+    fn entry_rows_sort_by_native_snapshot_time_not_tag_stamp() {
+        // 覆盖行：tag 时间戳最新（3000），但继承了旧的原生时间（1000）—— 应留在最后
+        let overwritten = cached_for_entry("com.a:apk", "新名|2.0|机主|3000", 1000, Some("旧备注"));
+        let middle = cached_for_entry("com.a:apk", "中名|1.1|机主|2000", 2000, None);
+        // 正常行：tag 时间戳旧（1000），但原生时间最新（4000）—— 排最前
+        let top = cached_for_entry("com.a:user", "老名|0.9|机主|1000", 4000, None);
+
+        let rows = build_entry_rows([&overwritten, &middle, &top].into_iter());
+
+        assert_eq!(
+            rows.iter().map(|r| r.time).collect::<Vec<_>>(),
+            vec![1000, 2000, 3000]
+        );
+        assert_eq!(rows[0].version.as_deref(), Some("0.9"));
+        assert_eq!(rows[2].version.as_deref(), Some("2.0"));
+        assert_eq!(rows[2].description.as_deref(), Some("旧备注"));
+        assert_eq!(rows[2].snapshots.len(), 1);
+    }
+
+    #[test]
+    fn entry_rows_group_by_stamp_and_pick_first_present_fields() {
+        // 排在前面的快照是空白备注时，不能连坐丢掉后面快照的有效备注
+        let apk = cached_for_entry("com.a:apk", "名字|1.2.3|张三|5000", 5001, Some("  "));
+        let user = cached_for_entry("com.a:user", "名字|1.2.3|张三|5000", 5002, Some("说明"));
+        let other = cached_for_entry("com.a:apk", "名字||张三|4000", 100, Some("  "));
+
+        let rows = build_entry_rows([&apk, &user, &other].into_iter());
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].time, 5000);
+        assert_eq!(rows[0].snapshots.len(), 2);
+        assert_eq!(rows[0].description.as_deref(), Some("说明"));
+        assert_eq!(rows[1].time, 4000);
+        assert_eq!(rows[1].version, None, "空版本段不能当成有效版本号");
+        assert_eq!(rows[1].description, None, "空白备注不下发");
+    }
+
+    #[test]
+    fn inherit_source_matches_same_kind_and_skips_icon() {
+        let apk = cached_for_entry("com.a:apk", "旧|1.0|u|1000", 1100, Some("apk 备注"));
+        let user = cached_for_entry("com.a:user", "旧|1.0|u|1000", 1200, Some("user 备注"));
+        let icon = cached_for_entry("com.a:icon", "com.a", 1000, None);
+        let old = vec![&apk, &user, &icon];
+
+        let apk_src = super::find_inherit_source("apk", &old).expect("apk 应配对到 apk");
+        assert_eq!(apk_src.time_ms, 1100);
+        assert_eq!(apk_src.description.as_deref(), Some("apk 备注"));
+
+        let user_src = super::find_inherit_source("user", &old).expect("user 应配对到 user");
+        assert_eq!(user_src.time_ms, 1200);
+        assert_eq!(user_src.description.as_deref(), Some("user 备注"));
+
+        assert!(super::find_inherit_source("obb", &old).is_none(), "没传 obb 旧快照就不继承");
+        assert!(super::find_inherit_source("icon", &old).is_none(), "icon 永不参与继承");
     }
 
     /// 测试用的 stage 清单（真机上由 Kotlin 的 `SnapshotKind` 传进来）。
@@ -6425,13 +6725,13 @@ mod tests {
                 sources: vec![src_dir.to_string_lossy().to_string()],
                 as_path: None,
                 skip_reason: None,
-                description: None,
                 parent: None,
                 excludes: Vec::new(),
                 ignore_inode: false,
             }],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
 
         // 这条测的是快照本身，不关心进度：用空实现，省掉对齐问题
@@ -6472,13 +6772,13 @@ mod tests {
                 sources: vec![src_dir.to_string_lossy().to_string()],
                 as_path: None,
                 skip_reason: None,
-                description: None,
                 parent: None,
                 excludes: Vec::new(),
                 ignore_inode: false,
             }],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
 
         let mut mem = test_region();
@@ -6616,13 +6916,13 @@ mod tests {
                 ],
                 as_path: None,
                 skip_reason: None,
-                description: None,
                 parent: None,
                 excludes: Vec::new(),
                 ignore_inode: false,
             }],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
 
         let progress = Arc::new(ProgressCtx::detached());
@@ -6683,7 +6983,6 @@ mod tests {
                     sources: vec![dir.to_string_lossy().to_string()],
                     as_path: Some("com.example".to_string()),
                     skip_reason: None,
-                    description: None,
                     parent: None,
                     excludes: Vec::new(),
                     ignore_inode: false,
@@ -6695,7 +6994,6 @@ mod tests {
                     sources: vec![dir.join("base.apk").to_string_lossy().to_string()],
                     as_path: Some("base.apk".to_string()),
                     skip_reason: None,
-                    description: None,
                     parent: None,
                     excludes: Vec::new(),
                     ignore_inode: false,
@@ -6703,6 +7001,7 @@ mod tests {
             ],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
 
         let progress = Arc::new(ProgressCtx::detached());
@@ -6745,7 +7044,6 @@ mod tests {
                     sources: vec![src.to_string_lossy().to_string()],
                     as_path: Some("com.example".to_string()),
                     skip_reason: None,
-                    description: None,
                     parent: None,
                     excludes: Vec::new(),
                     ignore_inode: false,
@@ -6757,7 +7055,6 @@ mod tests {
                     sources: vec![src.join("a.txt").to_string_lossy().to_string()],
                     as_path: Some("icon.png".to_string()),
                     skip_reason: None,
-                    description: None,
                     parent: None,
                     excludes: Vec::new(),
                     ignore_inode: false,
@@ -6765,6 +7062,7 @@ mod tests {
             ],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
 
         let progress = Arc::new(ProgressCtx::detached());
@@ -6818,7 +7116,6 @@ mod tests {
             sources: vec![src.to_string_lossy().to_string()],
             as_path: Some("com.example".to_string()),
             skip_reason: None,
-            description: None,
             parent: None,
             excludes: Vec::new(),
             ignore_inode: false,
@@ -6828,6 +7125,7 @@ mod tests {
             items: vec![item("apk"), item("user")],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
 
         let progress = Arc::new(ProgressCtx::detached());
@@ -6901,13 +7199,13 @@ mod tests {
                 sources: vec![src.to_string_lossy().to_string()],
                 as_path: Some("com.example".to_string()),
                 skip_reason: None,
-                description: None,
                 parent: None,
                 excludes: Vec::new(),
                 ignore_inode: false,
             }],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
 
         let progress = Arc::new(ProgressCtx::detached());
@@ -6998,13 +7296,13 @@ mod tests {
                 sources: vec![src.to_string_lossy().to_string()],
                 as_path: Some("com.example".to_string()),
                 skip_reason: None,
-                description: None,
                 parent: None,
                 excludes: Vec::new(),
                 ignore_inode: false,
             }],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
 
         let progress = Arc::new(ProgressCtx::detached());
@@ -7085,13 +7383,13 @@ mod tests {
                 sources: vec![src.to_string_lossy().to_string()],
                 as_path: Some("com.example".to_string()),
                 skip_reason: None,
-                description: None,
                 parent: None,
                 excludes: Vec::new(),
                 ignore_inode: false,
             }],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
 
         let backup_progress = Arc::new(ProgressCtx::detached());
@@ -7155,13 +7453,13 @@ mod tests {
                 sources: vec![src.to_string_lossy().to_string()],
                 as_path: Some("base.apk".to_string()),
                 skip_reason: None,
-                description: None,
                 parent: None,
                 excludes: Vec::new(),
                 ignore_inode: false,
             }],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
 
         let progress = Arc::new(ProgressCtx::detached());
@@ -7369,13 +7667,13 @@ mod tests {
                 sources: vec![src.to_string_lossy().to_string()],
                 as_path: None,
                 skip_reason: None,
-                description: None,
                 parent: None,
                 excludes: Vec::new(),
                 ignore_inode: false,
             }],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
         backup_repo(&request, Arc::new(ProgressCtx::detached())).expect("backup 应该成功");
         // 再备一次（内容变了）造出第二个索引文件：只有一个「太小」的索引文件时
@@ -7463,13 +7761,13 @@ mod tests {
                 sources: vec![src.to_string_lossy().to_string()],
                 as_path: None,
                 skip_reason: None,
-                description: None,
                 parent: None,
                 excludes: Vec::new(),
                 ignore_inode: false,
             }],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
         backup_repo(&request, Arc::new(ProgressCtx::detached())).expect("backup 应该成功");
 
@@ -7528,13 +7826,13 @@ mod tests {
                 sources: vec![src.to_string_lossy().to_string()],
                 as_path: Some("com.lock".to_string()),
                 skip_reason: None,
-                description: None,
                 parent: None,
                 excludes: Vec::new(),
                 ignore_inode: false,
             }],
             excludes: Vec::new(),
             batch: None,
+            inherit_from: Vec::new(),
         };
 
         let progress = Arc::new(ProgressCtx::detached());

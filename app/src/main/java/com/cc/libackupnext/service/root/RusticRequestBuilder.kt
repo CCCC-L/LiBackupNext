@@ -64,7 +64,6 @@ internal class RusticRequestBuilder(
 
         val appName = options.appName.ifBlank { packageName }
         val version = options.version
-        val overrides = options.overrides
 
         // 类型 -> 上一次同类快照的 id，作为 rustic 的 parent 做增量备份
         val parents = options.parents
@@ -75,19 +74,6 @@ internal class RusticRequestBuilder(
             listOf(appName.replace("|", "/"), version, userName, timestamp.toString())
                 .joinToString("|")
         )
-
-        // 覆盖备份时沿用旧快照的 label / tag / 备注
-        fun labelOf(kind: String, fallback: String): String =
-            overrides?.get(kind)?.label?.takeIf { it.isNotBlank() } ?: fallback
-
-        fun tagsOf(kind: String, fallback: List<String>): List<String> {
-            val raw = overrides?.get(kind)?.tags.orEmpty()
-            if (raw.isBlank()) return fallback
-            return raw.split(',').filter { it.isNotBlank() }
-        }
-
-        fun descriptionOf(kind: String): String? =
-            overrides?.get(kind)?.description?.takeIf { it.isNotBlank() }
 
         val batch = options.batch?.takeIf { it.isNotBlank() }
 
@@ -107,8 +93,7 @@ internal class RusticRequestBuilder(
                 tags = tags,
                 sources = listOf(source),
                 asPath = dir.name,
-                skipReason = if (File(source).isDirectory) null else "目录不存在",
-                description = descriptionOf(SnapshotKind.DIR.key)
+                skipReason = if (File(source).isDirectory) null else "目录不存在"
             ).copy(
                 // 目录也要显式 parent：否则每次备份都要全量扫一遍仓库找同类最新快照
                 parent = parents?.get(SnapshotKind.DIR.key)?.takeIf { it.isNotBlank() }
@@ -117,7 +102,8 @@ internal class RusticRequestBuilder(
                 items = listOf(dirItem),
                 // 不备份.thumbnails 文件夹和 .trashed开头的文件
                 excludes = listOf("!.thumbnails", "!.trashed*"),
-                batch = batch
+                batch = batch,
+                inheritFrom = options.inheritFrom.orEmpty()
             )
         }
 
@@ -137,20 +123,23 @@ internal class RusticRequestBuilder(
             val items = wanted.map { kind ->
                 item(
                     stage = kind.key,
-                    label = labelOf(kind.key, "$packageName:${kind.key}"),
-                    tags = tagsOf(kind.key, tags),
+                    label = "$packageName:${kind.key}",
+                    tags = tags,
                     sources = emptyList(),
                     // 兜底值：RusticServer 把内容导出成目录后，会把 as_path 覆盖成 "/"，
                     // 让整个导出目录就是快照根
-                    asPath = "${kind.key}.json",
-                    description = descriptionOf(kind.key)
+                    asPath = "${kind.key}.json"
                 ).copy(
                     system = true,
                     parent = parents?.get(kind.key)?.takeIf { it.isNotBlank() }
                 )
             }
 
-            return RusticBackupRequest(items = items, batch = batch)
+            return RusticBackupRequest(
+                items = items,
+                batch = batch,
+                inheritFrom = options.inheritFrom.orEmpty()
+            )
         }
 
         val items = mutableListOf<BackupItemDto>()
@@ -176,12 +165,11 @@ internal class RusticRequestBuilder(
             items.add(
                 item(
                     stage = SnapshotKind.APK.key,
-                    label = labelOf(SnapshotKind.APK.key, "$packageName:${SnapshotKind.APK.key}"),
-                    tags = tagsOf(SnapshotKind.APK.key, tags),
+                    label = "$packageName:${SnapshotKind.APK.key}",
+                    tags = tags,
                     sources = listOfNotNull(installDir),
                     asPath = "/",
                     skipReason = if (installDir == null) "找不到 APK" else null,
-                    description = descriptionOf(SnapshotKind.APK.key),
                     excludes = APK_EXCLUDES
                 )
             )
@@ -192,12 +180,11 @@ internal class RusticRequestBuilder(
             items.add(
                 item(
                     stage = SnapshotKind.OBB.key,
-                    label = labelOf(SnapshotKind.OBB.key, "$packageName:${SnapshotKind.OBB.key}"),
-                    tags = tagsOf(SnapshotKind.OBB.key, tags),
+                    label = "$packageName:${SnapshotKind.OBB.key}",
+                    tags = tags,
                     sources = listOf(obbPath),
                     asPath = packageName,
-                    skipReason = skipReasonOf(obbPath),
-                    description = descriptionOf(SnapshotKind.OBB.key)
+                    skipReason = skipReasonOf(obbPath)
                 )
             )
         }
@@ -208,15 +195,11 @@ internal class RusticRequestBuilder(
             items.add(
                 item(
                     stage = SnapshotKind.PERMISSIONS.key,
-                    label = labelOf(
-                        SnapshotKind.PERMISSIONS.key,
-                        "$packageName:${SnapshotKind.PERMISSIONS.key}"
-                    ),
-                    tags = tagsOf(SnapshotKind.PERMISSIONS.key, tags),
+                    label = "$packageName:${SnapshotKind.PERMISSIONS.key}",
+                    tags = tags,
                     sources = listOfNotNull(permissionFile),
                     asPath = "permissions.json",
-                    skipReason = if (permissionFile == null) "没有已授予的运行时权限" else null,
-                    description = descriptionOf(SnapshotKind.PERMISSIONS.key)
+                    skipReason = if (permissionFile == null) "没有已授予的运行时权限" else null
                 )
             )
         }
@@ -228,26 +211,21 @@ internal class RusticRequestBuilder(
             items.add(
                 item(
                     stage = SnapshotKind.USER.key,
-                    label = labelOf(SnapshotKind.USER.key, "$packageName:${SnapshotKind.USER.key}"),
-                    tags = tagsOf(SnapshotKind.USER.key, tags),
+                    label = "$packageName:${SnapshotKind.USER.key}",
+                    tags = tags,
                     sources = listOf(userDataPath),
                     asPath = packageName,
-                    skipReason = skipReasonOf(userDataPath),
-                    description = descriptionOf(SnapshotKind.USER.key)
+                    skipReason = skipReasonOf(userDataPath)
                 )
             )
             items.add(
                 item(
                     stage = SnapshotKind.USER_DE.key,
-                    label = labelOf(
-                        SnapshotKind.USER_DE.key,
-                        "$packageName:${SnapshotKind.USER_DE.key}"
-                    ),
-                    tags = tagsOf(SnapshotKind.USER_DE.key, tags),
+                    label = "$packageName:${SnapshotKind.USER_DE.key}",
+                    tags = tags,
                     sources = listOf(userDePath),
                     asPath = packageName,
-                    skipReason = skipReasonOf(userDePath),
-                    description = descriptionOf(SnapshotKind.USER_DE.key)
+                    skipReason = skipReasonOf(userDePath)
                 )
             )
 
@@ -256,11 +234,10 @@ internal class RusticRequestBuilder(
             items.add(
                 item(
                     stage = SnapshotKind.SSAID.key,
-                    label = labelOf(SnapshotKind.SSAID.key, "$packageName:${SnapshotKind.SSAID.key}"),
-                    tags = tagsOf(SnapshotKind.SSAID.key, tags),
+                    label = "$packageName:${SnapshotKind.SSAID.key}",
+                    tags = tags,
                     sources = emptyList(),
-                    asPath = "${SnapshotKind.SSAID.key}.json",
-                    description = descriptionOf(SnapshotKind.SSAID.key)
+                    asPath = "${SnapshotKind.SSAID.key}.json"
                 ).copy(system = true)
             )
         }
@@ -270,12 +247,11 @@ internal class RusticRequestBuilder(
             items.add(
                 item(
                     stage = SnapshotKind.DATA.key,
-                    label = labelOf(SnapshotKind.DATA.key, "$packageName:${SnapshotKind.DATA.key}"),
-                    tags = tagsOf(SnapshotKind.DATA.key, tags),
+                    label = "$packageName:${SnapshotKind.DATA.key}",
+                    tags = tags,
                     sources = listOf(dataPath),
                     asPath = packageName,
-                    skipReason = skipReasonOf(dataPath),
-                    description = descriptionOf(SnapshotKind.DATA.key)
+                    skipReason = skipReasonOf(dataPath)
                 )
             )
         }
@@ -295,7 +271,8 @@ internal class RusticRequestBuilder(
         return RusticBackupRequest(
             items = withParents,
             excludes = BACKUP_EXCLUDES,
-            batch = batch
+            batch = batch,
+            inheritFrom = options.inheritFrom.orEmpty()
         )
     }
 
@@ -317,7 +294,6 @@ internal class RusticRequestBuilder(
         sources: List<String>,
         asPath: String?,
         skipReason: String? = null,
-        description: String? = null,
         excludes: List<String>? = null,
         // 默认按源的路径可信度决定，见 [ignoreInodeFor]
         ignoreInode: Boolean = ignoreInodeFor(sources)
@@ -328,7 +304,6 @@ internal class RusticRequestBuilder(
         sources = sources,
         asPath = asPath,
         skipReason = skipReason,
-        description = description,
         excludes = excludes.orEmpty(),
         ignoreInode = ignoreInode
     )

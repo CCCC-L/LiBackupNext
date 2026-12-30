@@ -63,10 +63,3 @@ data class RepoOverview(
     /** 仓库里已经有 `包名:icon` 快照，备份时不用再存一次 */
     val hasIcon: Boolean
 )
-
-/** 覆盖备份时沿用旧快照的 label / tag / 备注。 */
-data class SnapshotOverride(
-    val label: String,
-    val tags: String,
-    val description: String?
-)
