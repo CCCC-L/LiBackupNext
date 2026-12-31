@@ -136,6 +136,36 @@ class TargetSpecsTest {
     }
 
     @Test
+    fun `目录的删除入口只对存储卷内路径开放`() {
+        val actions = TargetSpecs.of(BackupTarget.DIR).actions
+
+        listOf(
+            "/storage/emulated/0/DCIM",
+            "/data/media/0/Download",
+            "/storage/ABCD-1234/Movies"
+        ).forEach { path ->
+            assertEquals(
+                "$path 是卷内目录，应可打开也可删除",
+                listOf(ItemAction.OPEN_DIR, ItemAction.DELETE_DIR),
+                actions(app(packageName = path))
+            )
+        }
+
+        listOf(
+            "/",
+            "/data",
+            "/data/adb/modules",
+            "/system/etc",
+            "/mnt/media_rw/ABCD-1234",
+            "/storage/self/primary"
+        ).forEach { path ->
+            val list = actions(app(packageName = path))
+            assertTrue("$path 应保留打开文件夹", ItemAction.OPEN_DIR in list)
+            assertFalse("$path 是非卷目录，不应提供删除文件夹", ItemAction.DELETE_DIR in list)
+        }
+    }
+
+    @Test
     fun `目录的划线只看「已移除备份目标」，磁盘存在性由调用方注入`() {
         val spec = TargetSpecs.of(BackupTarget.DIR)
 

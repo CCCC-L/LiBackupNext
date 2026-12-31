@@ -51,27 +51,32 @@ interface MediaFileLister {
  * @param total 找到的媒体文件总数
  * @param truncated 超过 [AndroidMediaRescanner.MAX_FILES] 上限，后面的没扫
  * @param timedOut 超出总时间预算，提前收手
- * @param skipped 目标目录不在当前用户空间，根本没扫
+ * @param skipReason 跳过原因；非空表示根本没扫
  */
 data class RescanResult(
     val indexed: Int,
     val total: Int,
     val truncated: Boolean,
     val timedOut: Boolean,
-    val skipped: Boolean = false
+    val skipReason: SkipReason? = null
 ) {
+
+    enum class SkipReason { NON_VOLUME, CROSS_USER }
 
     /** 给用户看的一句话，挂在进度窗口的这一步下面。 */
     val text: String
-        get() = when {
-            skipped -> "目录不在当前用户空间，跳过索引重建"
-            timedOut -> "相册索引未完全更新（已处理 $indexed / $total 个文件）"
-            truncated -> "已更新相册索引（$indexed 个文件，目录文件过多，只处理了前 $total 个）"
-            // 找到文件但一个都没登记上，和「本来就没有媒体文件」是两回事，
-            // 混成一句话会让真正的失败看起来像正常
-            total == 0 -> "没有需要索引的媒体文件"
-            indexed == 0 -> "相册索引更新失败（$total 个文件未能登记）"
-            else -> "已更新相册索引（$indexed 个文件）"
+        get() = when (skipReason) {
+            SkipReason.NON_VOLUME -> "目录不在存储卷内，跳过索引重建"
+            SkipReason.CROSS_USER -> "目录不在当前用户空间，跳过索引重建"
+            null -> when {
+                timedOut -> "相册索引未完全更新（已处理 $indexed / $total 个文件）"
+                truncated -> "已更新相册索引（$indexed 个文件，目录文件过多，只处理了前 $total 个）"
+                // 找到文件但一个都没登记上，和「本来就没有媒体文件」是两回事，
+                // 混成一句话会让真正的失败看起来像正常
+                total == 0 -> "没有需要索引的媒体文件"
+                indexed == 0 -> "相册索引更新失败（$total 个文件未能登记）"
+                else -> "已更新相册索引（$indexed 个文件）"
+            }
         }
 }
 
@@ -85,19 +90,19 @@ internal class AndroidMediaRescanner(
         dir: String,
         onProgress: ((processed: Int, total: Int) -> Unit)?
     ): RescanResult = withContext(Dispatchers.IO) {
-        // 跨用户的目录（分身 / 工作资料）主进程看不到：MANAGE_EXTERNAL_STORAGE 只覆盖
-        // 自己那个用户空间。这种目录只能靠那个用户里的 MediaProvider 自己扫。
-        // SD 卡这类不归属用户的路径（userOf 返回 null）不受影响。
-        val dirUser = MediaPath.userOf(dir)
-        if (dirUser != null && dirUser != currentUserId()) {
-            return@withContext RescanResult(0, 0, false, false, skipped = true)
+        // 非存储卷目录（/data、/system、/mnt 等）不归 MediaStore 管，扫了也不进相册；SD 卡属于外置卷不受影响
+        if (!MediaPath.isInVolume(dir)) {
+            return@withContext RescanResult(0, 0, false, false, RescanResult.SkipReason.NON_VOLUME)
         }
 
-        // 直接走 root 列物理目录，不走 FUSE。
-        //
-        // 恢复是 root 直接写 /data/media 的，MediaProvider 的 FUSE 目录缓存还停在恢复前
-        // （实测：Camera 下只剩一个空的 Raw/，照片其实都在）。主进程 listFiles() 看到的是
-        // 旧内容，而 root 读物理路径没有这层缓存 —— 代价只是一次 shell 调用。
+        // 跨用户的目录（分身 / 工作资料）主进程看不到：MANAGE_EXTERNAL_STORAGE 只覆盖
+        // 自己那个用户空间。这种目录只能靠那个用户里的 MediaProvider 自己扫。
+        val dirUser = MediaPath.userOf(dir)
+        if (dirUser != null && dirUser != currentUserId()) {
+            return@withContext RescanResult(0, 0, false, false, RescanResult.SkipReason.CROSS_USER)
+        }
+
+        // 走 root 列物理目录，绕开 FUSE 目录缓存（见 [MediaFileLister]）
         val collected = collectViaRoot(dir)
 
         val files = collected.files

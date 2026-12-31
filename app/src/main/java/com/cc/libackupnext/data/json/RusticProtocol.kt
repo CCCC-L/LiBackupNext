@@ -32,7 +32,9 @@ data class OkResponse(
     val error: String? = null,
     val reason: String? = null,
     /** 404 时找不到的对象路径；其余原因为 null。 */
-    val path: String? = null
+    val path: String? = null,
+    /** 仅恢复响应使用：原生收尾有失败项，调用方需回退 shell fixupTree。 */
+    @SerialName("need_fixup") val needFixup: Boolean = false
 )
 
 // ==================== 主进程 -> root / Rust 的请求 ====================
@@ -196,8 +198,35 @@ data class RestoreTreeItem(
     val dest: String,
     val delete: Boolean = false,
     /** 快照类型（apk / user / data …）。Rust 侧用它给字节进度帧标 stage。 */
-    val stage: String = ""
+    val stage: String = "",
+    /** 归属策略，与 Rust 的 `OwnerPolicy` 一一对应。 */
+    val owner: RestoreOwner,
+    /** 目录权限覆盖（POSIX 权限位，如 0o2770 = 1528）；null = 用快照权限。仅 Fixed 生效。 */
+    @SerialName("dir_mode") val dirMode: Int? = null,
+    /** 原生标签与目录权限覆盖的作用根（target 路径）。仅 Fixed 生效。 */
+    @SerialName("label_target") val labelTarget: String? = null,
+    /** 标签源取 labelTarget 的父目录（外部存储无 MLS 类别）并无条件刷；false = 取自身标签，仅含 `:c` 时刷。 */
+    @SerialName("parent_context") val parentContext: Boolean = false
 )
+
+/** 恢复归属三态，wire 形式为 `{"type":"fixed","uid":..,"gid":..}` / `{"type":"recorded"}` / `{"type":"keep"}`。 */
+@Serializable
+sealed interface RestoreOwner {
+    /** 按传入的 uid/gid 逐节点恢复（应用数据、卷内文件夹、导出图标）。 */
+    @Serializable
+    @SerialName("fixed")
+    data class Fixed(val uid: Int, val gid: Int) : RestoreOwner
+
+    /** 按快照记录的属主/属组逐节点恢复（app uid 跳过，名字优先），不动 SELinux 标签。 */
+    @Serializable
+    @SerialName("recorded")
+    data object Recorded : RestoreOwner
+
+    /** 不动归属（APK / 系统数据等临时解包）。 */
+    @Serializable
+    @SerialName("keep")
+    data object Keep : RestoreOwner
+}
 
 // ==================== Rust -> 主进程的响应 ====================
 

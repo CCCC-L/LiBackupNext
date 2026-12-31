@@ -2,6 +2,7 @@ package com.cc.libackupnext.service.root
 
 import android.content.Context
 import com.cc.libackupnext.data.SnapshotKind
+import com.cc.libackupnext.data.json.RestoreOwner
 import com.cc.libackupnext.data.json.RestoreTreeItem
 import com.cc.libackupnext.data.json.RestoreTreeRequest
 import com.cc.libackupnext.service.json.AppJson
@@ -12,10 +13,9 @@ import java.io.File
 import java.nio.ByteBuffer
 
 /**
- * 恢复的底层动作：把快照解到某个路径，再修正归属 / SELinux 上下文。
+ * 恢复的底层动作：把快照解到目标路径，并按归属策略处理 SELinux 标签与目录权限（原生收尾优先，未完成回退 shell）。
  *
- * 依赖只有三样：cacheDir（临时解包目录）、native 库错误（提前短路）、
- * nativeRestore（真正解包）。都是构造注入，不读全局状态。
+ * cacheDir（临时解包目录）、nativeError（提前短路）、nativeRestore 均由构造注入，不读全局状态。
  */
 internal class RusticRestoreSupport(
     private val context: Context,
@@ -70,22 +70,22 @@ internal class RusticRestoreSupport(
     }
 
     /**
-     * 把一个快照解到 [dest]，再修正 [target] 的归属 / SELinux 上下文。
+     * 把一个快照解到 [dest]，并收尾 [target] 的归属、SELinux 标签与目录权限。
      *
-     * 两种用法：目录 / 应用数据恢复解到 [target] 的父目录（快照里带着顶层目录名，
-     * 所以 [dest] 默认取父目录）；导出图标这类单文件快照，[dest] 和 [target] 传同一个路径。
+     * 目录 / 应用数据恢复解到 [target] 的父目录（快照带顶层目录名，[dest] 默认取父目录）；
+     * 导出图标这类解包根即目标自身的场景，[dest] 与 [target] 传同一个路径。
+     * 收尾由 Rust 在解包时完成（仅 [RestoreOwner.Fixed] 应用 dirMode / 标签），未完成时才回退 shell `fixupTree`。
      *
      * @param stage 快照类型，Rust 侧用它给字节进度帧标 stage
      * @param delete 恢复后删掉 [dest] 里快照没有的文件。**里面还有别的东西时绝不能开**
      * @param parentContext 用父目录的 SELinux 上下文（外部存储必须 true）
-     * @param dirMode 恢复后统一设的目录权限；null = 保持快照里记录的权限
+     * @param dirMode 目录权限覆盖（八进制字符串如 "2770"）；null = 用快照目录权限
      * @return 出错时返回给用户看的说明，成功返回 null
      */
     fun restoreTree(
         snapshotId: String,
         target: File,
-        uid: Int,
-        gid: Int,
+        owner: RestoreOwner,
         stage: String = "",
         delete: Boolean = false,
         // target 都是 File(父目录, 名字) 拼出来的，父目录一定在
@@ -96,23 +96,35 @@ internal class RusticRestoreSupport(
         siblings: List<String> = emptyList()
     ): String? {
         val startedAt = System.currentTimeMillis()
-        val error = restoreTo(snapshotId, dest.absolutePath, delete, stage, siblings)
+        val dirModeBits = dirMode?.toIntOrNull(8)
+        val item = RestoreTreeItem(
+            id = snapshotId,
+            dest = dest.absolutePath,
+            delete = delete,
+            stage = stage,
+            owner = owner,
+            dirMode = dirModeBits,
+            labelTarget = target.absolutePath,
+            parentContext = parentContext
+        )
+        val (error, needFixup) = runRestoreItem(item, siblings)
         if (error.isNotBlank()) return error
         val restored = System.currentTimeMillis()
 
-        // 备份文件夹为空时Rustic不会写入快照中，所以补建一下，如果补建失败直接返回
-        if (!target.exists() && !target.mkdirs()) return null
-
-        fixupTree(target, uid, gid, parentContext, dirMode)
-        // 解包和归属（chown/chcon 各一遍全树）成本曲线不同，分开记；属调优埋点，只在详细日志落盘
+        val invalidDirMode = dirMode != null && dirModeBits == null
+        if (owner is RestoreOwner.Fixed && (needFixup || invalidDirMode)) {
+            AppLog.w("恢复", "原生收尾未完全生效，回退 shell 修正 ${target.absolutePath}")
+            // uid/gid 传 null：归属已由 Rust 设好，再 chown -R 会清掉已恢复的 setuid/setgid 位
+            fixupTree(target, uid = null, gid = null, parentContext = parentContext, dirMode = dirMode)
+        }
         AppLog.d(
             "恢复",
-            "落盘 $stage：解包 ${restored - startedAt}ms / 归属 ${System.currentTimeMillis() - restored}ms"
+            "落盘 $stage：解包 ${restored - startedAt}ms / 收尾 ${System.currentTimeMillis() - restored}ms"
         )
         return null
     }
 
-    /** 把单个快照恢复到 dest。 */
+    /** 把单个快照按 [RestoreOwner.Keep]（不动归属）解到 [dest]，不做 SELinux / dirMode 收尾。 */
     fun restoreTo(
         id: String,
         dest: String,
@@ -120,19 +132,20 @@ internal class RusticRestoreSupport(
         stage: String = "",
         siblings: List<String> = emptyList()
     ): String {
-        val payload = RestoreTreeRequest(
-            items = listOf(
-                RestoreTreeItem(id = id, dest = dest, delete = delete, stage = stage)
-            ),
-            siblings = siblings
+        val item = RestoreTreeItem(
+            id = id,
+            dest = dest,
+            delete = delete,
+            stage = stage,
+            owner = RestoreOwner.Keep
         )
-        return runSimple(payload.toJsonText(), nativeRestore)
+        return runRestoreItem(item, siblings).first
     }
 
-    /** 简单请求：转给 [runSimpleNative]，把 native 库错误一并带过去。 */
-    private fun runSimple(
-        request: String,
-        native: (ByteBuffer) -> Int,
-        failText: String = "操作失败"
-    ): String = runSimpleNative(request, native, nativeError, failText)
+    /** 执行单条 [RestoreTreeItem] 的 native 解包，返回「失败响应 JSON（空串 = 成功）to 是否需回退 shell 收尾」。 */
+    private fun runRestoreItem(item: RestoreTreeItem, siblings: List<String>): Pair<String, Boolean> {
+        val payload = RestoreTreeRequest(items = listOf(item), siblings = siblings).toJsonText()
+        val (error, response) = runNativeCall(payload, nativeRestore, nativeError, failText = "恢复失败")
+        return error to (response?.needFixup ?: false)
+    }
 }

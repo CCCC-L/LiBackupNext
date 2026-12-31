@@ -11,12 +11,13 @@ import android.os.IDeviceIdleController
 import android.os.ServiceManager
 import android.os.UserHandle
 import android.util.Log
-import com.cc.libackupnext.util.AppLog
 import com.android.internal.app.IAppOpsService
+import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.json.AppOpsFile
 import com.cc.libackupnext.data.json.AppStateFile
 import com.cc.libackupnext.service.json.parseJson
 import com.cc.libackupnext.service.json.toJsonText
+import com.cc.libackupnext.util.AppLog
 import com.topjohnwu.superuser.Shell
 import dev.rikka.tools.refine.Refine
 import java.io.File
@@ -323,15 +324,13 @@ internal const val MEDIA_RW_GID = 1023
 /** MediaProvider 的包名 */
 private const val MEDIA_PROVIDER_PACKAGE = "com.android.providers.media.module"
 
-/** 模拟卷路径：`/storage/emulated/<userId>/…` 或 `/data/media/<userId>/…`。 */
-private val EMULATED_VOLUME = Regex("""^/(?:storage/emulated|data/media)/(\d+)(?:/|$)""")
-
 /**
- * 外部存储里的路径该归谁：模拟卷是 MediaProvider 代写的，属主就是它；SD 卡属主 media_rw。
- * 属组一律 media_rw。取不到 MediaProvider 就退回 media_rw —— 归属不完美，但不影响恢复成功。
+ * 存储卷路径该归谁：模拟卷（[MediaPath.userOf] 非空）属主是对应用户的 MediaProvider，
+ * 可移除外置卷（SD 卡等）属主是 media_rw；属组一律 media_rw。
+ * 取不到 MediaProvider 就退回 media_rw —— 归属不完美，但不影响恢复成功。
  */
 internal fun externalStorageOwner(context: Context, path: String): Pair<Int, Int> {
-    val userId = EMULATED_VOLUME.find(path)?.groupValues?.get(1)?.toIntOrNull()
+    val userId = MediaPath.userOf(path)
     val uid = userId?.let { packageUid(context, MEDIA_PROVIDER_PACKAGE, it) }
     if (userId != null && uid == null && mediaProviderWarned.compareAndSet(false, true)) {
         AppLog.w(TAG, "找不到 MediaProvider，外部存储归属退回 media_rw")
@@ -340,21 +339,31 @@ internal fun externalStorageOwner(context: Context, path: String): Pair<Int, Int
 }
 
 /**
- * 恢复后修正归属和 SELinux 上下文。
+ * 卷内路径的归属：模拟卷归 MediaProvider:media_rw，可移除外置卷归 media_rw:media_rw；
+ * 不在卷内（判据见 [MediaPath.isInVolume]）返回 null，由调用方按快照记录还原。
+ */
+internal fun volumeOwner(context: Context, path: String): Pair<Int, Int>? {
+    if (!MediaPath.isInVolume(path)) return null
+    return externalStorageOwner(context, path.trimEnd('/'))
+}
+
+/**
+ * 恢复后修正 SELinux 上下文和权限（必要时改归属）。
  *
+ * @param uid 与 [gid] 都非空时才 `chown -R`，否则不动归属
+ * @param gid 见 [uid]
  * @param parentContext 用**父目录**的上下文而不是自己的。
  *   外部存储（/data/media/0/...）必须传 true —— 那里的文件不该带 MLS 类别，
  *   带上了就只有「类别相同」的那个应用能访问，别的应用连删除都做不到。
  *   应用数据（/data/user/0/<pkg>）要保持 false，它的类别是按 uid 算的，必须有。
- * @param dirMode 递归设置所有**目录**的权限，例如外部存储用户目录要 `2770`。
- *   文件不动 —— 删文件只要求父目录可写，文件本身保持 rustic 恢复出来的权限。
+ * @param dirMode 递归设置所有**目录**的权限（如外部存储用户目录 `2770`），文件保持快照权限不动。
  * @param fileMode 递归设置所有**文件**的权限。
- * @return 归属是否改成功。
+ * @return 修正是否成功。
  */
 internal fun fixupTree(
     file: File,
-    uid: Int,
-    gid: Int,
+    uid: Int?,
+    gid: Int?,
     parentContext: Boolean,
     dirMode: String?,
     fileMode: String? = null
@@ -376,7 +385,9 @@ internal fun fixupTree(
     }
     val script = buildString {
         append("ctx=\$(ls -Zd \"$ctxSource\" | grep -o 'u:object_r:[^ ]*'); ")
-        append("chown -R $uid:$gid \"$path\"; ")
+        if (uid != null && gid != null) {
+            append("chown -R $uid:$gid \"$path\"; ")
+        }
         append(chcon)
         if (dirMode != null) {
             append("; find \"$path\" -type d -exec chmod $dirMode {} +")
@@ -388,10 +399,10 @@ internal fun fixupTree(
 
     val result = runCatching { Shell.cmd(script).exec() }.getOrNull()
     if (result == null || !result.isSuccess) {
-        // 归属改不过去应用会读不到自己的数据，必须让用户看见；栈无定位价值，不附
+        // 修正失败应用会读不到自己的数据，必须让用户看见；栈无定位价值，不附
         val detail = result?.err?.joinToString(" ").orEmpty()
             .ifBlank { "退出码 ${result?.code ?: -1}" }
-        AppLog.e("恢复", "修改文件归属失败：$path（$detail）")
+        AppLog.e("恢复", "修正文件归属/标签/权限失败：$path（$detail）")
         return false
     }
     return true

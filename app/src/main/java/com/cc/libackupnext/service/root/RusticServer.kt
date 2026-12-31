@@ -12,6 +12,7 @@ import com.cc.libackupnext.data.json.BackupOptions
 import com.cc.libackupnext.data.json.ExportSnapshotRequest
 import com.cc.libackupnext.data.json.InitRepoRequest
 import com.cc.libackupnext.data.json.OkResponse
+import com.cc.libackupnext.data.json.RestoreOwner
 import com.cc.libackupnext.data.json.RestoreSnapshotsRequest
 import com.cc.libackupnext.data.json.SystemDataCountsResponse
 import com.cc.libackupnext.service.IRusticService
@@ -348,10 +349,9 @@ object RusticServer {
             runQuery(request, ::nativePruneEstimate, "估算可回收空间失败")
 
         /**
-         * 把一个快照解到指定目录，再把目录的归属交还给主进程。
+         * 把图标快照解到 `options.dest` 指定的目录，并把目录归属设为主进程 uid。
          *
-         * 和目录恢复走同一个 [RusticRestoreSupport.restoreTree]，区别只是快照里只有一个文件、没有顶层目录名，
-         * 所以解包目录本身就是目标。
+         * 快照内没有顶层目录名，解包目录本身就是收尾目标，因此 `target` 与 `dest` 传同一个目录。
          */
         override fun exportSnapshot(request: String): String {
             val options = request.parseJson<ExportSnapshotRequest>()
@@ -361,8 +361,7 @@ object RusticServer {
             return restoreSupport.restoreTree(
                 snapshotId = options.id,
                 target = dest,
-                uid = uid,
-                gid = uid,
+                owner = RestoreOwner.Fixed(uid, uid),
                 dest = dest,
                 parentContext = true
             ) ?: ""
@@ -423,19 +422,20 @@ object RusticServer {
                 byKind[SnapshotKind.DIR]?.let { id ->
                     emit(SnapshotKind.DIR, "running")
 
-                    // 和备份对称：写到 /data/media/0，而不是 FUSE 的 /sdcard。
-                    // 归属照系统自己写的来：模拟卷归 MediaProvider、SD 卡归 media_rw，属组一律 media_rw。
+                    // 和备份对称：写到 /data/media/<n>，而不是 FUSE 的 /sdcard。
+                    // 卷内刷卷属主 + 2770 + 父目录 ctx；非卷（/data/adb 等）按快照记录还原，不动标签。
                     val target = File(MediaPath.physical(packageName))
-                    val (uid, gid) = externalStorageOwner(context, target.absolutePath)
+                    val volOwner = volumeOwner(context, target.absolutePath)
+                    val owner = volOwner?.let { RestoreOwner.Fixed(it.first, it.second) }
+                        ?: RestoreOwner.Recorded
                     val error = restoreSupport.restoreTree(
                         snapshotId = id,
                         target = target,
                         stage = SnapshotKind.DIR.key,
                         delete = false,
-                        uid = uid,
-                        gid = gid,
-                        parentContext = true,
-                        dirMode = "2770",
+                        owner = owner,
+                        parentContext = volOwner != null,
+                        dirMode = if (volOwner != null) "2770" else null,
                         siblings = allIds
                     )
                     if (error != null) {
@@ -554,8 +554,7 @@ object RusticServer {
                         target = File(spec.dir, packageName),
                         stage = kind.key,
                         delete = deleteFirst,
-                        uid = appUid,
-                        gid = spec.gid,
+                        owner = RestoreOwner.Fixed(appUid, spec.gid),
                         dirMode = spec.dirMode,
                         siblings = allIds
                     )

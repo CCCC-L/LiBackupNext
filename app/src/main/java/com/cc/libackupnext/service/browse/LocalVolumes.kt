@@ -44,7 +44,7 @@ object LocalVolumes {
      * @param internalRoot 覆盖「内部存储」的落点。看别的用户的空间时传
      *   `/data/media/<userId>`：那个用户的 FUSE 视图（`/storage/emulated/<id>`）
      *   只有他启动着才挂得上，物理路径才总是读得到。
-     * @param extraShares 手动添加的自定义目录（已按存在性过滤），和共享挂载一起按路径排序。
+     * @param extraShares 手动添加的自定义目录（不按存在性过滤），与共享挂载排重后一起按路径排序。
      */
     suspend fun list(
         allowRoot: Boolean,

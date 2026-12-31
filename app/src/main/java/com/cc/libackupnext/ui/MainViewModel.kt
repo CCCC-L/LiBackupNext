@@ -277,6 +277,12 @@ class MainViewModel(
 
     // ==================== 目录存在性 ====================
 
+    /** 主进程能直接 stat 的只有主用户 FUSE 视图；`/data/media/0` 等物理路径主进程也会被 EACCES 挡住。 */
+    private fun canCheckDirLocally(path: String): Boolean {
+        val root = "/storage/emulated/${MediaPath.PRIMARY_USER_ID}"
+        return path == root || path.startsWith("$root/")
+    }
+
     /**
      * 主进程判不了的存在性：物理路径 -> 是否存在。
      *
@@ -290,27 +296,26 @@ class MainViewModel(
     val dirExistsMap: StateFlow<Map<String, Boolean>> = _dirExistsMap.asStateFlow()
 
     /**
-     * 这个目录现在还在不在。传可见路径（`/storage/emulated/<n>/…`）或 SD 卡 / `/mnt` 路径。
+     * 这个目录现在还在不在。传可见路径（`/storage/emulated/<n>/…`）或 SD 卡 / `/mnt` / `/data` 路径。
      *
-     * 只有主用户的空间普通进程同步就能判准；其余（别的用户、SD 卡、`/mnt` 共享挂载）
-     * 都查 root 探出来的缓存。
+     * 只有主用户的 FUSE 视图（`/storage/emulated/0/…`）普通进程同步就能判准；
+     * 其余（别的用户、`/data/media`、`/data/adb`、SD 卡、`/mnt`）都查 root 探出来的缓存。
      */
     fun dirExists(path: String): Boolean {
-        val owner = MediaPath.userOf(path)
-        if (owner == MediaPath.PRIMARY_USER_ID) return File(path).isDirectory
+        if (canCheckDirLocally(path)) return File(path).isDirectory
         return _dirExistsMap.value[MediaPath.physical(path)] ?: true
     }
 
     /**
      * 探一批目录（传可见路径）。
      *
-     * 只问主进程判不了的路径（不归属主用户的全部交给 root），同一个路径重复调用无副作用 ——
+     * 只问主进程判不了的路径（主用户 FUSE 视图之外的全部交给 root），同一个路径重复调用无副作用 ——
      * 界面按「候选路径集合」触发即可，不用自己记探过哪些。
      */
     fun probeDirs(paths: Collection<String>) {
         val targets = paths
+            .filterNot(::canCheckDirLocally)
             .map { MediaPath.physical(it) }
-            .filter { path -> MediaPath.userOf(path) != MediaPath.PRIMARY_USER_ID }
             .distinct()
         if (targets.isEmpty()) return
 

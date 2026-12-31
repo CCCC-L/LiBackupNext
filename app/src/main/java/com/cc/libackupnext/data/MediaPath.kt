@@ -12,16 +12,19 @@ package com.cc.libackupnext.data
  * 3. **交给 root 读写前换成物理路径** —— [physical]，`/storage/emulated/N` 是 FUSE
  *    视图，root 在那个路径上会被权限挡住，只有 `/data/media/N` 才读得到。
  *
- * 不归属任何用户的路径（SD 卡、`/mnt` 共享挂载）四个函数一律原样返回 ——
- * 它们本来就对所有用户可见，换算反而会算错。
+ * 不归属任何用户的路径（SD 卡、`/mnt` 共享挂载）在换算函数（[normalize] / [forUser] / [physical]）中
+ * 一律原样返回 —— 它们本来就对所有用户可见，换算反而会算错。
  */
 object MediaPath {
 
     /** `/storage/emulated/<userId>[/剩余部分]` */
     private val EMULATED = Regex("""^/storage/emulated/(\d+)(/.*)?$""")
 
-    /** `/data/media/<userId>[/剩余部分]` —— 只用于反查归属，不参与换算 */
+    /** `/data/media/<userId>[/剩余部分]` —— 模拟卷的物理落点 */
     private val PHYSICAL = Regex("""^/data/media/(\d+)(/.*)?$""")
+
+    /** 可移除外置卷 `/storage/<卷 id>`（SD 卡 / U 盘），排除 `/storage/emulated` 与 `/storage/self`。 */
+    private val REMOVABLE_VOLUME = Regex("""^/storage/(?!emulated(?:/|$)|self(?:/|$))[^/]+(?:/.*)?$""")
 
     /** 主用户 id：它的空间就是 `normalize` 之后的基准。 */
     const val PRIMARY_USER_ID = 0
@@ -36,6 +39,24 @@ object MediaPath {
         (EMULATED.find(path) ?: PHYSICAL.find(path))
             ?.groupValues?.get(1)
             ?.toIntOrNull()
+
+    /**
+     * 是否在存储卷内：模拟卷（[userOf] 非空）或可移除外置卷（[REMOVABLE_VOLUME]）二者之一。
+     *
+     * 纯路径判断、不读挂载表，供恢复归属、删除入口与媒体索引扫描共用同一判据：
+     * `/` 与 `/data` 等系统目录、`/mnt` 共享挂载、`/storage/self` 与相对路径都不算卷内。
+     */
+    fun isInVolume(path: String): Boolean {
+        val normalized = path.trimEnd('/')
+        return userOf(normalized) != null || REMOVABLE_VOLUME.matches(normalized)
+    }
+
+    /** 是否内部存储（模拟卷）根目录：`/storage/emulated/<userId>` 或 `/data/media/<userId>`，不含子目录。 */
+    fun isEmulatedRoot(path: String): Boolean {
+        val normalized = path.trimEnd('/')
+        val match = EMULATED.find(normalized) ?: PHYSICAL.find(normalized) ?: return false
+        return match.groupValues[2].isEmpty()
+    }
 
     /**
      * 配置层归一：`/storage/emulated/<任意>/X` → `/storage/emulated/0/X`。

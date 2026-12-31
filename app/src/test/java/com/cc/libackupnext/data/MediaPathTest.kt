@@ -1,7 +1,9 @@
 package com.cc.libackupnext.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -34,6 +36,79 @@ class MediaPathTest {
     fun `前缀像但不是模拟卷的路径不算`() {
         assertNull("0foo 不是合法的 user 段", MediaPath.userOf("/storage/emulated/0foo/DCIM"))
         assertNull(MediaPath.userOf("/storage/emulatedX/10/DCIM"))
+    }
+
+    // ==================== isInVolume ====================
+
+    @Test
+    fun `模拟卷和外置卷都在卷内`() {
+        listOf(
+            "/storage/emulated/0",
+            "/storage/emulated/0/DCIM/",
+            "/storage/emulated/10/Pictures",
+            "/data/media/0",
+            "/data/media/10/DCIM",
+            "/storage/ABCD-1234",
+            "/storage/ABCD-1234/DCIM/"
+        ).forEach { path ->
+            assertTrue("$path 应在卷内", MediaPath.isInVolume(path))
+        }
+    }
+
+    @Test
+    fun `文件系统根与系统目录不在卷内`() {
+        listOf(
+            "/",
+            "/data",
+            "/data/user/0/com.example",
+            "/system",
+            "/system/app",
+            "/mnt",
+            "/mnt/media_rw/ABCD-1234",
+            "/storage",
+            "/storage/",
+            "/storage/emulated",
+            "/storage/emulated/0foo/DCIM",
+            "/storage/self",
+            "/storage/self/primary",
+            "",
+            "DCIM",
+            "storage/emulated/0/DCIM",
+            "com.example.app"
+        ).forEach { path ->
+            assertFalse("$path 不应算卷内", MediaPath.isInVolume(path))
+        }
+    }
+
+    // ==================== isEmulatedRoot ====================
+
+    @Test
+    fun `内部存储根目录识别`() {
+        listOf(
+            "/storage/emulated/0",
+            "/storage/emulated/0/",
+            "/storage/emulated/10",
+            "/data/media/0",
+            "/data/media/10/"
+        ).forEach { path ->
+            assertTrue("$path 应是内部存储根目录", MediaPath.isEmulatedRoot(path))
+        }
+    }
+
+    @Test
+    fun `内部存储子目录与其它路径不是内部存储根目录`() {
+        listOf(
+            "/storage/emulated",
+            "/storage/emulated/0/DCIM",
+            "/data/media",
+            "/data/media/0/Android",
+            "/storage/ABCD-1234",
+            "/storage/self/primary",
+            "/",
+            ""
+        ).forEach { path ->
+            assertFalse("$path 不应是内部存储根目录", MediaPath.isEmulatedRoot(path))
+        }
     }
 
     // ==================== normalize ====================

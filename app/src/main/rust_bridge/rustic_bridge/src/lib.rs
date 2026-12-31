@@ -15,7 +15,7 @@
 //! 响应：`{"ok":true}` 或 `{"ok":false,"error":"..."}`
 //! 进度：`{"stage":"apk","done":123,"total":456,"finished":false}`
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,9 +29,9 @@ use jni::EnvUnowned;
 use rustic_backend::choose::BackendOptions;
 use rustic_backend::local::LocalBackend;
 use rustic_core::{
-    BackupOptions, ConfigOptions, Credentials, ErrorKind, KeyOptions, LsOptions, PathList, Progress,
-    ProgressBars, ProgressType, Repository, RepositoryBackends, RepositoryOptions, RusticProgress,
-    SnapshotOptions, StringList,
+    BackupOptions, ConfigOptions, Credentials, ErrorKind, KeyOptions, LocalSource, LsOptions,
+    Progress, ProgressBars, ProgressType, ReadSource, ReadSourceEntry, Repository,
+    RepositoryBackends, RepositoryOptions, RusticProgress, SnapshotOptions, StringList,
 };
 use rustic_core::repofile::{DeleteOption, SnapshotFile, SnapshotId};
 use rustic_core::repofile::NodeType;
@@ -370,7 +370,7 @@ struct SetLockRequest {
     locked: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct RestoreItem {
     id: String,
     dest: String,
@@ -381,6 +381,32 @@ struct RestoreItem {
     /// 读端才知道这些字节该挂到哪一步上。
     #[serde(default)]
     stage: String,
+    #[serde(default)]
+    owner: OwnerPolicy,
+    /// 目录权限覆盖（POSIX 权限位，如 0o2770）；None = 用快照权限。仅 Fixed 生效。
+    #[serde(default)]
+    dir_mode: Option<u32>,
+    /// 原生标签与目录权限覆盖的作用根（target 路径）。仅 Fixed 生效。
+    #[serde(default)]
+    label_target: Option<String>,
+    /// true = 取 label_target 父目录标签并无条件刷；false = 取自身标签，仅含 `:c` 类别时刷。仅 Fixed 生效。
+    #[serde(default)]
+    parent_context: bool,
+}
+
+/// 归属三态：固定 uid/gid、按快照记录还原、不动归属。wire 用 `type` 字段区分（snake_case）。
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OwnerPolicy {
+    Fixed { uid: u32, gid: u32 },
+    Recorded,
+    Keep,
+}
+
+impl Default for OwnerPolicy {
+    fn default() -> Self {
+        Self::Keep
+    }
 }
 
 #[derive(Deserialize)]
@@ -4159,6 +4185,13 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     run_simple(env, buffer, |ptr, capacity| respond(ptr, capacity, warm_indexed_repo()))
 }
 
+/// 恢复成功响应：`need_fixup=true` 表示数据已落盘但原生标签/权限收尾有未完成项，需回退 shell。
+#[derive(Serialize)]
+struct RestoreOkResponse {
+    ok: bool,
+    need_fixup: bool,
+}
+
 /// `RusticServer.nativeRestore(buffer: ByteBuffer): Int`
 #[no_mangle]
 pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_nativeRestore<'local>(
@@ -4167,12 +4200,33 @@ pub extern "system" fn Java_com_cc_libackupnext_service_root_RusticServer_native
     buffer: JByteBuffer<'local>,
 ) -> jint {
     run_simple(env, buffer, |ptr, capacity| {
-        handle_json_request(ptr, capacity, |request: &RestoreRequest| {
-            // 进度端由 root 侧 Kotlin 在整笔恢复开始前安装（nativeSetProgress），
-            // 恢复的步骤状态也由它编排（权限 / 系统数据不是 rustic 干的）
-            set_current_stage("");
-            restore_snapshots(request)
-        })
+        let request: RestoreRequest = match read_request(ptr, capacity) {
+            Ok(request) => request,
+            Err(message) => {
+                write_json(ptr, capacity, &BridgeResponse::err(message));
+                return 1;
+            }
+        };
+        // 进度端由 root 侧 Kotlin 在整笔恢复开始前安装（nativeSetProgress），
+        // 恢复的步骤状态也由它编排（权限 / 系统数据不是 rustic 干的）
+        set_current_stage("");
+        match restore_snapshots(&request) {
+            Ok(need_fixup) => {
+                write_json(
+                    ptr,
+                    capacity,
+                    &RestoreOkResponse {
+                        ok: true,
+                        need_fixup,
+                    },
+                );
+                0
+            }
+            Err(failure) => {
+                write_json(ptr, capacity, &BridgeResponse::err(failure));
+                1
+            }
+        }
     })
 }
 
@@ -4256,14 +4310,15 @@ fn snapshot_tree<S: rustic_core::IndexedFull + Sync>(
     Ok(snapshot.tree)
 }
 
-fn restore_snapshots(request: &RestoreRequest) -> Result<(), Failure> {
+/// 执行请求里的所有快照解包，返回 `need_fixup`（是否有 item 需要回退 shell 收尾）。
+fn restore_snapshots(request: &RestoreRequest) -> Result<bool, Failure> {
     let started = std::time::Instant::now();
     // 恢复只读仓库，但它要读的包可能正被整理仓库删掉，所以和写操作互斥
     let _gate = enter_write_gate();
     let gate_ms = started.elapsed().as_millis();
 
     if request.items.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     // 恢复一个应用会分 5 次进来（apk / user / user_de / data / permissions），
@@ -4281,6 +4336,7 @@ fn restore_snapshots(request: &RestoreRequest) -> Result<(), Failure> {
         resolve_trees(repository.as_ref(), &request.siblings);
     }
 
+    let mut need_fixup = false;
     for item in &request.items {
         let item_at = std::time::Instant::now();
         let tree = snapshot_tree(repository.as_ref(), &item.id)?;
@@ -4292,12 +4348,13 @@ fn restore_snapshots(request: &RestoreRequest) -> Result<(), Failure> {
         set_current_stage(&item.stage);
         let bytes = BytesProgress::default();
 
-        let outcome = restore_snapshot(
+        let result = restore_snapshot(
             repository.as_ref(),
             tree,
             std::path::Path::new(&item.dest),
             item.delete,
             &bytes,
+            ItemMeta::from_item(item),
         );
         let all_ms = item_at.elapsed().as_millis();
         rust_log_debug!(
@@ -4305,10 +4362,10 @@ fn restore_snapshots(request: &RestoreRequest) -> Result<(), Failure> {
             item.stage,
             all_ms - snap_ms
         );
-        outcome.map_err(|e| e.context(format!("恢复 {} 失败：", item.id)))?;
+        need_fixup |= result.map_err(|e| e.context(format!("恢复 {} 失败：", item.id)))?;
     }
 
-    Ok(())
+    Ok(need_fixup)
 }
 
 /// 恢复时同时写文件的线程数。
@@ -4398,6 +4455,7 @@ fn blob_batch_size(file_count: usize) -> usize {
 }
 
 /// 恢复线程降到的 nice 值：让前台（安装、滚动）优先拿到 CPU / IO。
+#[cfg_attr(not(unix), allow(dead_code))]
 const RESTORE_NICE: i32 = 10;
 
 /// 把当前线程降为后台优先级（每个线程只设一次）。
@@ -4541,6 +4599,8 @@ fn restore_file<S: rustic_core::IndexedFull + Sync>(
     node: &rustic_core::repofile::Node,
     target: &std::path::Path,
     blobs_per_file: usize,
+    owner: Option<OwnerIds>,
+    selinux: Option<&SelinuxLabel>,
 ) -> Result<(), Failure> {
     use std::io::Write;
 
@@ -4583,7 +4643,7 @@ fn restore_file<S: rustic_core::IndexedFull + Sync>(
     }
     // 权限和时间都在已打开的 fd 上设：路径版要重新走一遍路径解析，还得再 open 一次，
     // 4.4 万文件时全是白花的（实测这一笔里小文件开销是唯一大头）。
-    finish_file_meta(&file, node);
+    finish_file_meta(&file, node, owner, selinux);
     drop(file);
 
     // 账分两笔：`blob_nanos` 是这块数据等网络的时间，剩下全算落盘（建文件 / 写 / chmod /
@@ -4595,16 +4655,379 @@ fn restore_file<S: rustic_core::IndexedFull + Sync>(
     Ok(())
 }
 
-/// 在已打开的 fd 上还原权限和时间。
-///
-/// 顺序有讲究：必须在内容写完、长度校验通过之后再设，写盘会改动 mtime。
-#[cfg(unix)]
-fn finish_file_meta(file: &std::fs::File, node: &rustic_core::repofile::Node) {
-    use std::os::unix::fs::PermissionsExt;
+// ==================== 恢复归属与收尾标签 ====================
 
-    // 有些应用数据必须是 0600
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnerIds {
+    uid: Option<u32>,
+    gid: Option<u32>,
+}
+
+impl OwnerIds {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn is_empty(self) -> bool {
+        self.uid.is_none() && self.gid.is_none()
+    }
+
+    /// 转成 chown/fchown 参数：(uid_t)-1 表示该项不动。
+    #[cfg(unix)]
+    fn raw(self) -> (libc::uid_t, libc::gid_t) {
+        (
+            self.uid.unwrap_or(u32::MAX) as libc::uid_t,
+            self.gid.unwrap_or(u32::MAX) as libc::gid_t,
+        )
+    }
+}
+
+/// 数字 AID 跨设备稳定段：避开 2900-2999 与 5000-5999 两个 OEM 段，也不碰 >=10000 的 appId。
+fn aid_is_portable(uid: u32) -> bool {
+    (uid < 5000 && !(2900..3000).contains(&uid)) || (9000..10000).contains(&uid)
+}
+
+/// 按快照记录解析属主/属组：名字优先，失败回退稳定数字段；uid/gid 独立判断，全不可还为 None。
+fn recorded_owner(
+    uid: Option<u32>,
+    user: Option<&str>,
+    gid: Option<u32>,
+    group: Option<&str>,
+    mut lookup_user: impl FnMut(&str) -> Option<u32>,
+    mut lookup_group: impl FnMut(&str) -> Option<u32>,
+) -> Option<OwnerIds> {
+    let resolve = |num: Option<u32>, name: Option<&str>, lookup: &mut dyn FnMut(&str) -> Option<u32>| {
+        let num = num?;
+        if num >= 10000 {
+            return None;
+        }
+        if let Some(name) = name.filter(|s| !s.is_empty()) {
+            if let Some(found) = lookup(name).filter(|found| *found < 10000) {
+                return Some(found);
+            }
+        }
+        aid_is_portable(num).then_some(num)
+    };
+
+    let uid = resolve(uid, user, &mut lookup_user);
+    let gid = resolve(gid, group, &mut lookup_group);
+    if uid.is_none() && gid.is_none() {
+        None
+    } else {
+        Some(OwnerIds { uid, gid })
+    }
+}
+
+#[derive(Default)]
+struct OwnerResolver {
+    users: HashMap<String, Option<u32>>,
+    groups: HashMap<String, Option<u32>>,
+}
+
+impl OwnerResolver {
+    fn resolve(&mut self, policy: OwnerPolicy, meta: &rustic_core::repofile::Metadata) -> Option<OwnerIds> {
+        match policy {
+            OwnerPolicy::Keep => None,
+            OwnerPolicy::Fixed { uid, gid } => Some(OwnerIds { uid: Some(uid), gid: Some(gid) }),
+            OwnerPolicy::Recorded => recorded_owner(
+                meta.uid,
+                meta.user.as_deref(),
+                meta.gid,
+                meta.group.as_deref(),
+                |name| cached_lookup(&mut self.users, name, lookup_user),
+                |name| cached_lookup(&mut self.groups, name, lookup_group),
+            ),
+        }
+    }
+}
+
+fn cached_lookup(
+    cache: &mut HashMap<String, Option<u32>>,
+    name: &str,
+    lookup: impl FnOnce(&str) -> Option<u32>,
+) -> Option<u32> {
+    if let Some(cached) = cache.get(name) {
+        return *cached;
+    }
+    let found = lookup(name);
+    cache.insert(name.to_string(), found);
+    found
+}
+
+#[cfg(unix)]
+fn lookup_user(name: &str) -> Option<u32> {
+    nix::unistd::User::from_name(name).ok().flatten().map(|u| u.uid.as_raw())
+}
+
+#[cfg(not(unix))]
+fn lookup_user(_name: &str) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn lookup_group(name: &str) -> Option<u32> {
+    nix::unistd::Group::from_name(name).ok().flatten().map(|g| g.gid.as_raw())
+}
+
+#[cfg(not(unix))]
+fn lookup_group(_name: &str) -> Option<u32> {
+    None
+}
+
+/// 对目录 / 符号链接改归属：lchown 不跟随符号链接。
+#[cfg(unix)]
+fn chown_path(path: &Path, owner: Option<OwnerIds>) {
+    let Some(owner) = owner.filter(|o| !o.is_empty()) else { return };
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let (uid, gid) = owner.raw();
+    if unsafe { libc::lchown(c_path.as_ptr(), uid, gid) } != 0 {
+        rust_log(5, &format!("chown {} 失败：{}", path.display(), std::io::Error::last_os_error()));
+    }
+}
+
+#[cfg(not(unix))]
+fn chown_path(_path: &Path, _owner: Option<OwnerIds>) {}
+
+// Go `io/fs` mode 类型位与特殊位（见 rustic_core `nix_mapper.rs`）：低 9 位同 POSIX，特殊位在高位，
+// 直接 `& 0o7777` 会丢掉 setuid/setgid/sticky。
+const GO_MODE_DIR: u32 = 1 << 31;
+const GO_SETUID: u32 = 1 << 23;
+const GO_SETGID: u32 = 1 << 22;
+const GO_STICKY: u32 = 1 << 20;
+
+/// 快照 Go mode 转成 chmod 权限位（含 setuid/setgid/sticky，不含文件类型位）。
+const fn posix_perm_bits(go_mode: u32) -> u32 {
+    let mut mode = go_mode & 0o777;
+    if go_mode & GO_SETUID != 0 {
+        mode |= 0o4000;
+    }
+    if go_mode & GO_SETGID != 0 {
+        mode |= 0o2000;
+    }
+    if go_mode & GO_STICKY != 0 {
+        mode |= 0o1000;
+    }
+    mode
+}
+
+/// 与 shell 规则一致：外部存储（parent_context）无条件刷标签；应用数据仅 ctx 带 `:c` 类别时刷。
+#[cfg_attr(not(unix), allow(dead_code))]
+fn selinux_apply_rule(ctx: &[u8], parent_context: bool) -> bool {
+    parent_context || ctx.windows(2).any(|w| w == b":c")
+}
+
+#[cfg(unix)]
+const SELINUX_XATTR_NAME: &std::ffi::CStr = c"security.selinux";
+
+/// 待刷到整棵恢复树的 SELinux 标签；任一节点写失败置位，交由调用方回退 shell fixupTree。
+#[cfg(unix)]
+struct SelinuxLabel {
+    ctx: Vec<u8>,
+    failed: AtomicBool,
+}
+
+#[cfg(unix)]
+impl SelinuxLabel {
+    fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    fn note_failure(&self, what: &str, err: std::io::Error) {
+        if !self.failed.swap(true, Ordering::Relaxed) {
+            rust_log(5, &format!("{what} 失败（回退 shell 修正）：{err}"));
+        }
+    }
+
+    /// 新文件直接在已打开的 fd 上写标签：省一次路径解析；fsetxattr 只改 ctime，不动 mtime 与权限位。
+    fn set_fd(&self, file: &std::fs::File) {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                SELINUX_XATTR_NAME.as_ptr(),
+                self.ctx.as_ptr() as *const libc::c_void,
+                self.ctx.len(),
+                0,
+            )
+        };
+        if rc != 0 {
+            self.note_failure("fsetxattr security.selinux", std::io::Error::last_os_error());
+        }
+    }
+
+    /// 目录 / 软链用 l 系接口（不跟随软链），已是目标标签则跳过写。
+    fn set_path(&self, path: &Path) {
+        if read_selinux_ctx(path).as_deref() == Some(self.ctx.as_slice()) {
+            return;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            self.note_failure(
+                "lsetxattr 路径含 NUL",
+                std::io::Error::from_raw_os_error(libc::EINVAL),
+            );
+            return;
+        };
+        let rc = unsafe {
+            libc::lsetxattr(
+                c_path.as_ptr(),
+                SELINUX_XATTR_NAME.as_ptr(),
+                self.ctx.as_ptr() as *const libc::c_void,
+                self.ctx.len(),
+                0,
+            )
+        };
+        if rc != 0 {
+            self.note_failure(
+                &format!("lsetxattr {}", path.display()),
+                std::io::Error::last_os_error(),
+            );
+        }
+    }
+}
+
+/// 读 `security.selinux`（lgetxattr 不跟随软链），剥掉可能存在的尾部 NUL 后返回纯标签字节。
+#[cfg(unix)]
+fn read_selinux_ctx(path: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = [0u8; 1024];
+    let n = unsafe {
+        libc::lgetxattr(
+            c_path.as_ptr(),
+            SELINUX_XATTR_NAME.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len(),
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    let mut ctx = buf[..n as usize].to_vec();
+    while ctx.last() == Some(&0) {
+        ctx.pop();
+    }
+    if ctx.is_empty() {
+        None
+    } else {
+        Some(ctx)
+    }
+}
+
+/// 解析目标标签与「读源失败是否需回退 shell」。
+/// parent_context=false 时源标签读不到或不含 `:c`，shell `case "$ctx" in *:c*)` 同样跳过，无需回退；
+/// parent_context=true 时 shell 会无条件 chcon（空标签会报错），原生读不到源标签就交回 shell 处理。
+#[cfg(unix)]
+fn plan_selinux(source: Option<&Path>, parent_context: bool) -> (Option<SelinuxLabel>, bool) {
+    let Some(source) = source else {
+        return (None, false);
+    };
+    match read_selinux_ctx(source) {
+        Some(ctx) if selinux_apply_rule(&ctx, parent_context) => {
+            let label = SelinuxLabel {
+                ctx,
+                failed: AtomicBool::new(false),
+            };
+            (Some(label), false)
+        }
+        Some(_) => (None, false),
+        None => (None, parent_context),
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)] // 非 Unix 恒为 None，只作类型占位
+struct SelinuxLabel;
+
+#[cfg(not(unix))]
+impl SelinuxLabel {
+    fn is_failed(&self) -> bool {
+        false
+    }
+    fn set_path(&self, _path: &Path) {}
+}
+
+#[cfg(not(unix))]
+fn plan_selinux(_source: Option<&Path>, _parent_context: bool) -> (Option<SelinuxLabel>, bool) {
+    (None, false)
+}
+
+/// Fixed 收尾的 SELinux 标签源路径：`parent_context=true` 取作用根父目录，否则取作用根自身。
+fn selinux_source(root: &Path, parent_context: bool) -> &Path {
+    if parent_context {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    }
+}
+
+/// 单个恢复 item 的收尾参数：归属、目录权限覆盖（POSIX 位）与原生 SELinux 标签。
+/// 非 Fixed 策略除 `owner` 外一律留空，由 Rust 统一忽略标签/权限覆盖字段。
+#[derive(Default)]
+struct ItemMeta {
+    owner: OwnerPolicy,
+    dir_mode: Option<u32>,
+    label_target: Option<PathBuf>,
+    root_owner: Option<OwnerIds>,
+    selinux: Option<SelinuxLabel>,
+    label_setup_failed: bool,
+}
+
+impl ItemMeta {
+    fn from_item(item: &RestoreItem) -> Self {
+        let OwnerPolicy::Fixed { uid, gid } = item.owner else {
+            return Self {
+                owner: item.owner,
+                ..Default::default()
+            };
+        };
+        let label_target = item.label_target.as_ref().map(PathBuf::from);
+        let ctx_source = label_target
+            .as_deref()
+            .map(|root| selinux_source(root, item.parent_context));
+        // parent_context=false 时标签源是作用根自身：尚未创建时先建出来供读标签
+        //（create_dir_all 不改已有目录的标签与属主）；收尾时会补齐它的属主、权限与标签。
+        if let Some(root) = &label_target {
+            let _ = std::fs::create_dir_all(root);
+        }
+        let (selinux, label_setup_failed) = plan_selinux(ctx_source, item.parent_context);
+        Self {
+            owner: item.owner,
+            dir_mode: item.dir_mode,
+            label_target,
+            root_owner: Some(OwnerIds {
+                uid: Some(uid),
+                gid: Some(gid),
+            }),
+            selinux,
+            label_setup_failed,
+        }
+    }
+}
+
+/// 在已打开的 fd 上还原归属、权限、时间和 SELinux 标签。
+///
+/// 必须在内容写完、长度校验通过之后再设（写盘会改 mtime）；chown 会清 setuid/setgid 位，
+/// 所以排在 chmod 前，标签最后写（fsetxattr 只改 ctime）。
+#[cfg(unix)]
+fn finish_file_meta(
+    file: &std::fs::File,
+    node: &rustic_core::repofile::Node,
+    owner: Option<OwnerIds>,
+    selinux: Option<&SelinuxLabel>,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    if let Some(owner) = owner.filter(|o| !o.is_empty()) {
+        let (uid, gid) = owner.raw();
+        if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
+            rust_log(5, &format!("fchown 失败：{}", std::io::Error::last_os_error()));
+        }
+    }
+
     if let Some(mode) = node.meta.mode {
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777));
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(posix_perm_bits(mode)));
     }
 
     // 不写回去的话恢复出来的文件全是「刚刚」
@@ -4618,10 +5041,20 @@ fn finish_file_meta(file: &std::fs::File, node: &rustic_core::repofile::Node) {
             let _ = file.set_times(times);
         }
     }
+
+    if let Some(label) = selinux {
+        label.set_fd(file);
+    }
 }
 
 #[cfg(not(unix))]
-fn finish_file_meta(_file: &std::fs::File, _node: &rustic_core::repofile::Node) {}
+fn finish_file_meta(
+    _file: &std::fs::File,
+    _node: &rustic_core::repofile::Node,
+    _owner: Option<OwnerIds>,
+    _selinux: Option<&SelinuxLabel>,
+) {
+}
 
 /// 取一批块，返回顺序与传入的块清单一致。
 ///
@@ -4692,31 +5125,28 @@ struct PackLayout {
     windows_all: Vec<Vec<(Id, u32)>>,
 }
 
-/// 按索引算三件事：每个包「这一笔最多读到哪」、每个文件的数据落在哪个包、
-/// 这一笔一共要读哪些窗口。
+/// 一趟索引遍历算出 [PackLayout]：各包可读末尾、各文件首块所在窗口与全部窗口。
 ///
 /// 包尾：窗口读必须收窄到包尾，底层 `read_partial` 是 `read_exact`，长度越过文件末尾
 /// **报错**而不是短读。这个值以前靠 `list_with_size(FileType::Pack)` 问仓库
 /// （递归列 254 个包目录，实测顺序 8.1 s、冷的时候几十秒），而它只是优化 ——
 /// 那一次请求超时就会把整笔恢复判成断连。
 ///
-/// 现在改从索引算：遍历时已经拿到每个文件的数据块清单，索引里每个块都记着
-/// 「在哪个包、包内偏移、长度」，同一个包里最大的「偏移 + 长度」就是能读到的末尾。
-/// 索引本来就在内存里（恢复靠它定位块），所以这一趟只花几毫秒，且一次请求都不发。
+/// 现在改从索引算：索引里每个块都记着「在哪个包、包内偏移、长度」，同一个包里最大的
+/// 「偏移 + 长度」就是能读到的末尾。索引本来就在内存里（恢复靠它定位块），
+/// 三项一趟顺手算出，只花几毫秒、不发一次请求。
 ///
-/// 算出来的值可能比真实包尾**小** —— 包里可能还有别的快照的块，那些不在这一批文件里。
-/// 小是安全的：窗口短一点，多付一次请求；大了才会把一条本来能成功的读变成越界错误。
-///
-/// 归包（第二项）是给 [pack_order] 用的，窗口清单（第三项）是给预取用的，
-/// 同一趟遍历顺手记下，不另扫一遍。
+/// 算出来的值可能比真实包尾**小**（别的快照的块不在这一批文件里）：窗口短一点只是多付一次请求，
+/// 越界才会把本来能成功的读变成错误。
 fn pack_layout<S: rustic_core::IndexedFull>(
     repository: &Repository<S>,
-    files: &[(std::path::PathBuf, rustic_core::repofile::Node)],
+    files: &[PendingFile],
 ) -> PackLayout {
     let mut ends: BTreeMap<Id, u32> = BTreeMap::new();
     let mut windows_of: Vec<Option<(Id, u32)>> = Vec::with_capacity(files.len());
     let mut windows_all: Vec<Vec<(Id, u32)>> = Vec::with_capacity(files.len());
-    for (_, node) in files {
+    for file in files {
+        let node = &file.node;
         let mut window = None;
         let mut every: Vec<(Id, u32)> = Vec::new();
         if let Some(content) = node.content.as_deref() {
@@ -4750,17 +5180,10 @@ fn pack_layout<S: rustic_core::IndexedFull>(
     }
 }
 
-/// 预取清单：按 [window_order] 给出的消费顺序走一遍，每个窗口只留第一次出现的位置。
+/// 预取清单：按 [window_order] 的消费顺序收集窗口，每个窗口只保留第一次出现的位置。
 ///
-/// 清单必须**覆盖每一个窗口**，而且排在「第一次需要它的那个文件」的位置上。
-///
-/// 以前按包轮转排（A1 B1 C1 … A2 B2 …），想当然地以为 24 路是同时在 19 个包上推进的；
-/// 实际是 rayon 从头到尾顺序发活，消费前沿是一条顺序扫过去的线。轮转清单于是永远落后于
-/// 前沿，读的全是消费线程早就读过、已经被淘汰的窗口 —— 实测 145 个窗口发出 291 次请求。
-///
-/// 也不能只记每个文件的**第一块**：dedup 会把重复内容的块挪到包里任意远处，实测 145 个
-/// 窗口里有 46 个不是任何文件第一块所在的窗口，清单漏了它们，预取就走不到，只能等消费
-/// 线程按需去要 —— 那 18 次请求串在最后 3.5 秒里，主体 6.0 秒就干完了。
+/// 消费前沿近似顺序推进，因此必须覆盖每个文件的全部窗口（不能只取首块，见 [PackLayout::windows_all]），
+/// 并排在第一次需要它的位置；按包轮转或漏窗口都会让预取落后于消费、触发重读。
 fn window_plan(seq: &[usize], windows_all: &[Vec<(Id, u32)>]) -> Vec<(Id, u32)> {
     let mut seen: BTreeSet<(Id, u32)> = BTreeSet::new();
     let mut plan: Vec<(Id, u32)> = Vec::new();
@@ -4857,30 +5280,44 @@ fn join_inside_dest(
     Ok(target)
 }
 
+/// 待落盘文件：目标路径、节点与遍历期预解析好的归属绑在一起，避免平行 Vec 下标错位。
+struct PendingFile {
+    target: std::path::PathBuf,
+    node: rustic_core::repofile::Node,
+    owner: Option<OwnerIds>,
+}
+
 /// 把快照内容展开到 dest（快照里的路径都是相对路径）。
 ///
 /// 只吃 `tree` 而不是整个 `SnapshotFile`：恢复真正用到的只有根 tree 的 blob id，
 /// 而元数据（label / time / tags）已经在调用方手里了。这样「取快照」这一步就能被
 /// [SNAPSHOT_TREES] 缓存掉，不必为了一个 id 去读一整个快照文件。
+///
+/// 返回 `need_fixup`：原生 SELinux 标签或 `dir_mode` 覆盖有未完成项时为 true，
+/// 调用方据此回退 shell `fixupTree`（数据本身已完整落盘）。
 fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
     repository: &Repository<S>,
     tree: TreeId,
     dest: &std::path::Path,
     delete: bool,
     bytes: &BytesProgress,
-) -> Result<(), Failure> {
+    meta: ItemMeta,
+) -> Result<bool, Failure> {
     let phase = std::time::Instant::now();
+    let mut owner_resolver = OwnerResolver::default();
+    let owner_policy = meta.owner;
+    let selinux = meta.selinux.as_ref();
 
     let mut written: std::collections::HashSet<std::path::PathBuf> =
         std::collections::HashSet::new();
-    // 目录权限最后再设：先设成只读的话，后面的文件就写不进去了
-    let mut dir_modes: Vec<(std::path::PathBuf, u32)> = Vec::new();
+    // (路径, 快照 Go mode)：权限最后统一设，避免先设只读后写不进文件
+    let mut dirs: Vec<(std::path::PathBuf, Option<u32>)> = Vec::new();
     // 目录的修改时间要等所有文件写完再设（写文件会改动父目录的 mtime）
     let mut dir_times: Vec<(std::path::PathBuf, i64, u32)> = Vec::new();
-    // 先把目录建好，文件收集起来并行写
-    let mut files: Vec<(std::path::PathBuf, rustic_core::repofile::Node)> = Vec::new();
+    // 先把目录建好，文件（含单线程遍历期解析好的归属）收集起来并行写
+    let mut files: Vec<PendingFile> = Vec::new();
     // 符号链接必须建成真正的链接（以前当空文件写，Termux 这类应用直接废掉）
-    let mut symlinks: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut symlinks: Vec<(std::path::PathBuf, std::path::PathBuf, Option<OwnerIds>)> = Vec::new();
     // 硬链接
     let mut hardlink_primary: std::collections::HashMap<(u64, u64), std::path::PathBuf> =
         std::collections::HashMap::new();
@@ -4917,9 +5354,9 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
             if node.subtree.is_some() {
                 std::fs::create_dir_all(&target)
                     .map_err(|e| format!("{}: {e}", target.display()))?;
-                if let Some(mode) = node.meta.mode {
-                    dir_modes.push((target.clone(), mode));
-                }
+                // chown 排在最后的目录 chmod 之前（chown 会清 setgid）
+                chown_path(&target, owner_resolver.resolve(owner_policy, &node.meta));
+                dirs.push((target.clone(), node.meta.mode));
                 if let Some(mtime) = node.meta.mtime {
                     dir_times.push((
                         target.clone(),
@@ -4938,7 +5375,8 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
             // 符号链接：记下目标，等文件和目录都就位后统一创建
             if matches!(&node.node_type, NodeType::Symlink { .. }) {
                 let link = node.node_type.to_link().to_path_buf();
-                symlinks.push((target, link));
+                let owner = owner_resolver.resolve(owner_policy, &node.meta);
+                symlinks.push((target, link, owner));
                 continue;
             }
 
@@ -4952,13 +5390,15 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
             if node.meta.inode != 0 {
                 let key = (node.meta.device_id, node.meta.inode);
                 if let Some(primary) = hardlink_primary.get(&key) {
+                    // follower 与 primary 同一 inode，primary 已改过归属，这里跳过
                     hardlink_followers.push((target, primary.clone()));
                     continue;
                 }
                 hardlink_primary.insert(key, target.clone());
             }
 
-            files.push((target, node));
+            let owner = owner_resolver.resolve(owner_policy, &node.meta);
+            files.push(PendingFile { target, node, owner });
         }
     }
     // 遍历结束：到现在为止一个数据字节都没读，进度条不动是正常的
@@ -4973,7 +5413,7 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
 
     if !files.is_empty() {
         // 总量直接来自快照元数据：恢复不需要扫盘，也不需要走 rustic 的 ProgressBars
-        bytes.set_length(files.iter().map(|(_, node)| node.meta.size).sum());
+        bytes.set_length(files.iter().map(|f| f.node.meta.size).sum());
 
         // 每个文件内部要几个块：按「同时有几个文件在跑」摊全局预算。
         // 这一项只决定线程数（不摊的话会起 16×16=256 个线程去抢 64 个名额），
@@ -5049,7 +5489,8 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
                 // 数据块按 4 MiB 窗口读：小文件一个块一次往返的话，4.5 万次请求全耗在
                 // 延迟上（实测 3.75 MB/s）。
                 seq.par_iter().with_max_len(RESTORE_CHUNK).try_for_each(|index| {
-                    let (target, node) = &files[*index];
+                    let file = &files[*index];
+                    let node = &file.node;
                     // 按路记账，见 [RESTORE_SLOTS]
                     let slot = rayon::current_thread_index()
                         .map(|at| &RESTORE_SLOTS[at % RESTORE_SLOTS.len()]);
@@ -5059,7 +5500,14 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
                                 .store(phase.elapsed().as_millis() as u64, Ordering::Relaxed);
                         }
                     }
-                    let result = restore_file(repository, node, target, blobs_per_file);
+                    let result = restore_file(
+                        repository,
+                        node,
+                        &file.target,
+                        blobs_per_file,
+                        file.owner,
+                        selinux,
+                    );
                     if let Some(slot) = slot {
                         slot.last_ms
                             .store(phase.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -5117,16 +5565,38 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
     }
 
     // 建符号链接：放在设目录权限之前，否则只读目录里建不了
-    for (target, link) in symlinks {
+    for (target, link, owner) in symlinks {
         remove_existing(&target);
         create_symlink(&target, &link)
             .map_err(|e| format!("{}: {e}", target.display()))?;
+        chown_path(&target, owner);
+        if let Some(label) = selinux {
+            label.set_path(&target);
+        }
     }
 
-    // 由深到浅设置目录权限
-    dir_modes.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
-    for (path, mode) in dir_modes {
-        set_mode(&path, mode);
+    // 由深到浅设置目录权限与标签（标签写在 chmod 后、mtime 前）
+    let mut dir_mode_failed = false;
+    let mut label_root_done = false;
+    dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, snapshot_mode) in dirs {
+        apply_dir_mode(&path, snapshot_mode, meta.dir_mode, &mut dir_mode_failed);
+        if let Some(label) = selinux {
+            label.set_path(&path);
+        }
+        if meta.label_target.as_deref() == Some(path.as_path()) {
+            label_root_done = true;
+        }
+    }
+    // 兜底不在快照目录清单里的作用根（如旧版无根节点的空目录快照）；绝不拿 dest（父目录）当作用根
+    if let Some(root) = &meta.label_target {
+        if !label_root_done && root.is_dir() {
+            chown_path(root, meta.root_owner);
+            apply_dir_mode(root, None, meta.dir_mode, &mut dir_mode_failed);
+            if let Some(label) = selinux {
+                label.set_path(root);
+            }
+        }
     }
 
     // 目录时间也由深到浅写回，避免被父目录的写入覆盖
@@ -5157,7 +5627,9 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
         data_ms as f64 / 1000.0
     );
 
-    Ok(())
+    Ok(dir_mode_failed
+        || meta.label_setup_failed
+        || selinux.map_or(false, |s| s.is_failed()))
 }
 
 /// 目标位置如果有东西就清掉，保证后续 create / symlink 不会撞车。
@@ -5181,15 +5653,33 @@ fn create_symlink(_target: &std::path::Path, _link: &std::path::Path) -> std::io
     Ok(())
 }
 
-/// 设置权限位（Windows 上编译时是空实现，真机是 Android）。
+/// 设置目录 POSIX 权限位（入参已是 POSIX 位，含 setuid/setgid/sticky；非 Unix 为空实现）。
 #[cfg(unix)]
-fn set_mode(path: &std::path::Path, mode: u32) {
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o7777));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &std::path::Path, _mode: u32) {}
+fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// 设目录 POSIX 权限：`dir_mode` 策略覆盖优先，否则用 `snapshot_mode`（Go mode 转换）。
+/// `dir_mode` 已是 POSIX 位（含 0o2000 setgid），不能再过 `posix_perm_bits`。
+/// 策略覆盖写失败记 `failed`（交 shell 兜底）；快照自身权限写失败保持原行为忽略。
+fn apply_dir_mode(path: &Path, snapshot_mode: Option<u32>, dir_mode: Option<u32>, failed: &mut bool) {
+    if let Some(mode) = dir_mode.or_else(|| snapshot_mode.map(posix_perm_bits)) {
+        if let Err(err) = set_mode(path, mode) {
+            if dir_mode.is_some() {
+                if !*failed {
+                    rust_log(5, &format!("目录 chmod {} 失败：{err}", path.display()));
+                }
+                *failed = true;
+            }
+        }
+    }
+}
 
 /// 删掉 dest 下不在 written 里的条目，只处理快照出现过的顶层目录，避免误删别的应用。
 fn remove_extras(
@@ -5420,6 +5910,126 @@ fn backup_repo(request: &BackupRequest, progress: Arc<ProgressCtx>) -> Result<()
     outcome
 }
 
+/// 包装 LocalSource，在条目流头部补回被上游跳过的 depth-0 根目录节点
+/// （否则快照顶层是 TreeIterator 补的空壳：uid/gid=None、mode=0755）。
+struct RootedSource {
+    inner: LocalSource,
+    root: Option<PathBuf>,
+}
+
+/// 只有「单个目录源 + as_path 是它的单段文件夹名」时才补：虚拟根 "/" 或多源拼接不能补。
+fn injectable_root(sources: &[PathBuf], as_path: Option<&Path>) -> Option<PathBuf> {
+    if sources.len() != 1 {
+        return None;
+    }
+    let as_path = as_path?;
+    let mut components = as_path.components();
+    let single_name = match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None) => name,
+        _ => return None,
+    };
+    let source = &sources[0];
+    if source.file_name() != Some(single_name) {
+        return None;
+    }
+    Some(source.clone())
+}
+
+/// 目录的 POSIX `st_mode` → Go mode（目录固定带 ModeDir 类型位，特殊位映射到 Go 高位）。
+#[cfg_attr(not(unix), allow(dead_code))]
+const fn dir_go_mode(posix_mode: u32) -> u32 {
+    let mut mode = GO_MODE_DIR | (posix_mode & 0o777);
+    if posix_mode & 0o4000 != 0 {
+        mode |= GO_SETUID;
+    }
+    if posix_mode & 0o2000 != 0 {
+        mode |= GO_SETGID;
+    }
+    if posix_mode & 0o1000 != 0 {
+        mode |= GO_STICKY;
+    }
+    mode
+}
+
+/// 根目录节点的 `Metadata`：与默认 `LocalSourceSaveOptions` 对目录的映射保持一致
+///（atime 取 mtime、记录真实 ctime、目录 device_id/links 记 0）。
+/// extended_attributes 恢复侧不消费，这里留空，避免为根节点再引 xattr 直接依赖。
+#[cfg(unix)]
+fn root_dir_metadata(m: &std::fs::Metadata) -> rustic_core::repofile::Metadata {
+    use std::os::unix::fs::MetadataExt;
+
+    let uid = m.uid();
+    let gid = m.gid();
+    let mtime = m.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok());
+    rustic_core::repofile::Metadata {
+        mode: Some(dir_go_mode(m.mode())),
+        mtime,
+        atime: mtime,
+        ctime: jiff::Timestamp::new(m.ctime(), m.ctime_nsec() as i32).ok(),
+        uid: Some(uid),
+        gid: Some(gid),
+        user: nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+            .ok()
+            .flatten()
+            .map(|u| u.name),
+        group: nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(gid))
+            .ok()
+            .flatten()
+            .map(|g| g.name),
+        inode: m.ino(),
+        device_id: 0,
+        size: 0,
+        links: 0,
+        extended_attributes: Vec::new(),
+    }
+}
+
+#[cfg(not(unix))]
+fn root_dir_metadata(m: &std::fs::Metadata) -> rustic_core::repofile::Metadata {
+    let mtime = m.modified().ok().and_then(|t| jiff::Timestamp::try_from(t).ok());
+    rustic_core::repofile::Metadata {
+        mtime,
+        atime: mtime,
+        ..Default::default()
+    }
+}
+
+fn source_root_entry(root: &Path) -> Option<ReadSourceEntry<<LocalSource as ReadSource>::Open>> {
+    let m = std::fs::metadata(root).ok()?;
+    if !m.is_dir() {
+        return None;
+    }
+    // path 必须等于 root 本身：archiver 用 path.strip_prefix(backup_path) 拼 as_path，
+    // 这里 backup_path 就是 sources[0] == root（strip 出空串后落点正好等于 as_path）。
+    Some(ReadSourceEntry {
+        path: root.to_path_buf(),
+        node: rustic_core::repofile::Node::new_node(
+            root.file_name()?,
+            NodeType::Dir,
+            root_dir_metadata(&m),
+        ),
+        open: None,
+    })
+}
+
+impl ReadSource for RootedSource {
+    type Open = <LocalSource as ReadSource>::Open;
+    type Iter = std::iter::Chain<
+        std::option::IntoIter<rustic_core::RusticResult<ReadSourceEntry<Self::Open>>>,
+        <LocalSource as ReadSource>::Iter,
+    >;
+
+    fn size(&self) -> rustic_core::RusticResult<Option<u64>> {
+        self.inner.size()
+    }
+
+    fn entries(&self) -> Self::Iter {
+        let first: Option<rustic_core::RusticResult<_>> =
+            self.root.as_deref().and_then(source_root_entry).map(Ok);
+        first.into_iter().chain(self.inner.entries())
+    }
+}
+
 fn backup_items(
     request: &BackupRequest,
     repository: &Repository<rustic_core::IndexedIdsStatus>,
@@ -5521,10 +6131,20 @@ fn backup_items(
         // 真改过内容时 ctime 一定会变，靠 ctime 仍然能发现，不损失正确性。
         backup_options.parent_opts.ignore_inode = item.ignore_inode;
 
-        let paths: PathList = sources.into_iter().collect();
+        let local = LocalSource::new(
+            backup_options.ignore_save_opts,
+            &backup_options.excludes,
+            &backup_options.ignore_filter_opts,
+            &sources,
+        )
+        .map_err(|e| describe_error(&e).context(format!("备份 {} 失败：", item.stage)))?;
+        let source = RootedSource {
+            inner: local,
+            root: injectable_root(&sources, backup_options.as_path.as_deref()),
+        };
 
         let snapshot = repository
-            .backup(&backup_options, &paths, snapshot)
+            .archive(&backup_options, &source, snapshot, &sources)
             // 前缀不能吃掉类别：传输层失败照样要报成「连不上」
             .map_err(|e| describe_error(&e).context(format!("备份 {} 失败：", item.stage)))?;
 
@@ -7229,6 +7849,8 @@ mod tests {
                 dest: out.to_string_lossy().to_string(),
                 delete: true,
                 stage: "user".to_string(),
+                owner: super::OwnerPolicy::Keep,
+                ..Default::default()
             }],
             siblings: Vec::new(),
         })
@@ -7324,6 +7946,8 @@ mod tests {
                 dest: out.to_string_lossy().to_string(),
                 delete: false,
                 stage: "user".to_string(),
+                owner: super::OwnerPolicy::Keep,
+                ..Default::default()
             }],
             siblings: Vec::new(),
         })
@@ -7414,6 +8038,8 @@ mod tests {
                 dest: out.to_string_lossy().to_string(),
                 delete: false,
                 stage: "user".to_string(),
+                owner: super::OwnerPolicy::Keep,
+                ..Default::default()
             }],
             siblings: Vec::new(),
         });
@@ -7911,5 +8537,226 @@ mod tests {
             .unwrap();
         assert_eq!(*second, 2);
         assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn owner_policy_wire_tags_and_defaults() {
+        use super::{OwnerPolicy, RestoreItem};
+        assert_eq!(OwnerPolicy::default(), OwnerPolicy::Keep);
+
+        let item: RestoreItem = serde_json::from_str(r#"{"id":"x","dest":"/tmp"}"#).unwrap();
+        assert_eq!(item.owner, OwnerPolicy::Keep);
+
+        let item: RestoreItem = serde_json::from_str(
+            r#"{"id":"x","dest":"/data/user/0","owner":{"type":"fixed","uid":10123,"gid":1078},"dir_mode":1528,"label_target":"/data/media/0/Android/data/com.termux","parent_context":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            item.owner,
+            OwnerPolicy::Fixed {
+                uid: 10123,
+                gid: 1078
+            }
+        );
+        assert_eq!(item.dir_mode, Some(0o2770));
+        assert_eq!(
+            item.label_target.as_deref(),
+            Some("/data/media/0/Android/data/com.termux")
+        );
+        assert!(item.parent_context);
+
+        for (wire, expected) in [
+            (r#"{"type":"recorded"}"#, OwnerPolicy::Recorded),
+            (r#"{"type":"keep"}"#, OwnerPolicy::Keep),
+        ] {
+            let parsed: OwnerPolicy = serde_json::from_str(wire).unwrap();
+            assert_eq!(parsed, expected);
+        }
+    }
+
+    #[test]
+    fn selinux_source_uses_parent_or_self() {
+        use super::selinux_source;
+        use std::path::Path;
+        let root = Path::new("/data/media/0/Android/data/com.termux");
+        assert_eq!(
+            selinux_source(root, true),
+            Path::new("/data/media/0/Android/data")
+        );
+        assert_eq!(selinux_source(root, false), root);
+        assert_eq!(selinux_source(Path::new("/"), true), Path::new("/"));
+    }
+
+    #[test]
+    fn dir_go_mode_posix_roundtrip_and_selinux_rule() {
+        use super::{GO_MODE_DIR, GO_SETGID, dir_go_mode, posix_perm_bits, selinux_apply_rule};
+        assert_eq!(dir_go_mode(0o2750), GO_MODE_DIR | GO_SETGID | 0o750);
+        for posix in [0o755, 0o2750, 0o4751, 0o1755] {
+            assert_eq!(posix_perm_bits(dir_go_mode(posix)), posix, "Go/POSIX 特殊位往返");
+        }
+
+        assert!(selinux_apply_rule(
+            b"u:object_r:app_data_file:s0:c66,c256,c512,c768",
+            false
+        ));
+        assert!(!selinux_apply_rule(
+            b"u:object_r:media_userdir_file:s0",
+            false
+        ));
+        assert!(selinux_apply_rule(
+            b"u:object_r:media_userdir_file:s0",
+            true
+        ));
+    }
+
+    #[test]
+    fn recorded_owner_prefers_name_skips_app_and_oem_ranges() {
+        use super::{OwnerIds, recorded_owner};
+        let got = recorded_owner(Some(2000), Some("shell"), Some(2000), Some("shell"), |_| Some(2001), |n| {
+            assert_eq!(n, "shell");
+            Some(2000)
+        })
+        .unwrap();
+        assert_eq!(got.uid, Some(2001), "名字解析结果优先于记录数字");
+
+        let got = recorded_owner(Some(10123), Some("u0_a123"), Some(1023), Some("media_rw"), |_| None, |_| None)
+            .unwrap();
+        assert_eq!(got.uid, None, "app uid >=10000 不按名字或数字还原，gid <10000 独立处理");
+        assert_eq!(got.gid, Some(1023));
+
+        assert!(recorded_owner(Some(10500), None, None, None, |_| None, |_| None).is_none());
+        assert!(recorded_owner(Some(2950), None, Some(5500), None, |_| None, |_| None).is_none());
+        assert_eq!(
+            recorded_owner(Some(0), None, Some(2000), None, |_| None, |_| None).unwrap(),
+            OwnerIds { uid: Some(0), gid: Some(2000) }
+        );
+        assert_eq!(
+            recorded_owner(Some(1000), Some("weird"), None, None, |_| Some(10123), |_| None)
+                .unwrap()
+                .uid,
+            Some(1000),
+            "名字解析出 >=10000 不采纳，回退稳定数字段"
+        );
+    }
+
+    #[test]
+    fn posix_perm_bits_decodes_go_special_bits() {
+        use super::{GO_SETGID, GO_SETUID, GO_STICKY, posix_perm_bits};
+        assert_eq!(posix_perm_bits(0o755), 0o755);
+        assert_eq!(posix_perm_bits(0x8000_0000 | 0o750), 0o750, "目录类型位不混进权限位");
+        assert_eq!(posix_perm_bits(GO_SETUID | 0o755), 0o4755);
+        assert_eq!(posix_perm_bits(GO_SETGID | 0o750), 0o2750);
+        assert_eq!(posix_perm_bits(GO_STICKY | 0o777), 0o1777);
+        assert_eq!(
+            posix_perm_bits(0x8000_0000 | GO_SETUID | GO_SETGID | GO_STICKY | 0o751),
+            0o7751
+        );
+        assert_eq!(posix_perm_bits(0x0080_01ED), 0o4755, "map_mode_to_go(0o4755) 编码");
+    }
+
+    #[test]
+    fn injectable_root_only_for_single_matching_dir() {
+        use super::injectable_root;
+        use std::path::{Path, PathBuf};
+        assert_eq!(
+            injectable_root(&[PathBuf::from("/data/local/tmp")], Some(Path::new("tmp"))),
+            Some(PathBuf::from("/data/local/tmp"))
+        );
+        assert_eq!(injectable_root(&[PathBuf::from("/data/local/tmp")], Some(Path::new("/"))), None);
+        assert_eq!(injectable_root(&[PathBuf::from("/data/local/tmp")], Some(Path::new("base.apk"))), None);
+        assert_eq!(injectable_root(&[PathBuf::from("/a/tmp"), PathBuf::from("/b/tmp")], Some(Path::new("tmp"))), None);
+    }
+
+    /// 走生产备份入口：根目录真实权限被写进快照；恢复时 fchown 在 chmod 之前。
+    #[cfg(unix)]
+    #[test]
+    fn backup_root_metadata_and_fixed_owner_keep_setuid() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("rustic-owner-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let repo_dir = base.join("repo");
+        let src = base.join("src_dir");
+        let out = base.join("out");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::write(src.join("a.bin"), b"owner-check").unwrap();
+        std::fs::set_permissions(src.join("a.bin"), std::fs::Permissions::from_mode(0o4755)).unwrap();
+
+        let repo = repo_dir.to_string_lossy().to_string();
+        let _guard = setup_repo(&repo);
+
+        let request = BackupRequest {
+            items: vec![BackupItem {
+                stage: "user".to_string(),
+                label: "com.owner:user".to_string(),
+                tags: vec![],
+                sources: vec![src.to_string_lossy().to_string()],
+                as_path: Some("src_dir".to_string()),
+                skip_reason: None,
+                parent: None,
+                excludes: Vec::new(),
+                ignore_inode: false,
+            }],
+            excludes: Vec::new(),
+            batch: None,
+            inherit_from: Vec::new(),
+        };
+        backup_repo(&request, Arc::new(ProgressCtx::detached())).unwrap();
+
+        let snap = super::list_snapshots(&super::ListRequest {
+            package_name: "com.owner".to_string(),
+        })
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+
+        super::restore_snapshots(&super::RestoreRequest {
+            items: vec![super::RestoreItem {
+                id: snap.id,
+                dest: out.to_string_lossy().to_string(),
+                delete: false,
+                stage: "user".to_string(),
+                owner: super::OwnerPolicy::Recorded,
+                ..Default::default()
+            }],
+            siblings: Vec::new(),
+        })
+        .expect("Recorded 恢复成功");
+
+        let restored_root = out.join("src_dir");
+        assert_eq!(
+            std::fs::metadata(&restored_root).unwrap().mode() & 0o7777,
+            0o750,
+            "顶层目录权限应按快照记录还原（RootedSource 注入生效）"
+        );
+        assert_eq!(
+            std::fs::metadata(restored_root.join("a.bin")).unwrap().mode() & 0o7777,
+            0o4755,
+            "chown 必须早于 chmod，setuid 位不能被清掉"
+        );
+
+        let out2 = base.join("out2");
+        super::restore_snapshots(&super::RestoreRequest {
+            items: vec![super::RestoreItem {
+                id: snap.id,
+                dest: out2.to_string_lossy().to_string(),
+                delete: false,
+                stage: "user".to_string(),
+                owner: super::OwnerPolicy::Fixed { uid: 0, gid: 0 },
+                ..Default::default()
+            }],
+            siblings: Vec::new(),
+        })
+        .expect("Fixed 恢复成功");
+        assert_eq!(
+            std::fs::metadata(out2.join("src_dir").join("a.bin")).unwrap().mode() & 0o7777,
+            0o4755,
+            "Fixed 恢复同样保留 setuid"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

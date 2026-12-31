@@ -77,6 +77,7 @@ import com.cc.libackupnext.ui.di.LocalShareDirs
 import com.cc.libackupnext.ui.theme.FadeContentTransform
 import com.cc.libackupnext.ui.theme.dialogContainer
 import com.cc.libackupnext.ui.theme.pageTransitionSpec
+import com.cc.libackupnext.util.AppLog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -152,12 +153,13 @@ fun FolderPickerDialog(
     mode: FolderPickerMode,
     repo: RemoteRepo?,
     initialPath: String,
+    /** 是否在卷列表页列出「根目录」("/")（文件备份选择器用来进系统目录； "/" 禁选）。 */
     allowRoot: Boolean,
     onPick: (String) -> Unit,
     onBack: () -> Unit,
     /** 本地浏览看哪个用户的空间；非 0 时「内部存储」走 /data/media/<userId>。 */
     userId: Int = MediaPath.PRIMARY_USER_ID,
-    /** 第一屏是否列出自定义存储位置；文件夹 tab 选备份目录时传 false。 */
+    /** 第一屏是否列出自定义存储位置。 */
     showCustomShares: Boolean = true
 ) {
     val isLocal = mode == FolderPickerMode.LOCAL
@@ -311,7 +313,6 @@ fun FolderPickerDialog(
         val result: Result<List<PickerRow>> = when {
             // 本地第一屏：只向业务层要卷列表，UI 不分类、不排序、不拼路径
             isLocal && targetPath == VOLUME_PAGE -> runCatching {
-                // 自定义存储位置只在选仓库位置时列；文件夹 tab 选备份目录不显示
                 val extras = if (showCustomShares) shareDirs.volumes() else emptyList()
                 customVolumes = extras
                 LocalVolumes.list(allowRoot, userRoot, extras).map { vol ->
@@ -671,19 +672,34 @@ fun FolderPickerDialog(
                 }
             }
 
-            // 悬浮按钮：没有底栏背景、没有分隔线，直接浮在列表上。
-            // 卷列表页还不是一个可选目录，不显示
+            // 悬浮按钮：卷列表页不显示。本地 "/" 不可选；。
+            // 不可选时用不透明灰底（默认禁用色半透明会透出底下文字），Button 保持可点以便点击弹提示。
             if (page.path != VOLUME_PAGE) {
+                val rootNotAllowed = isLocal && page.path == "/"
                 Button(
-                    onClick = { onPick(visiblePath(page.path)) },
+                    onClick = {
+                        if (rootNotAllowed) {
+                            AppLog.toastOnMain("不能备份根目录")
+                        } else {
+                            onPick(visiblePath(page.path))
+                        }
+                    },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth(0.6f)
                         .padding(bottom = 16.dp),
                     shape = MaterialTheme.shapes.large,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
+                        containerColor = if (rootNotAllowed) {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        contentColor = if (rootNotAllowed) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onPrimary
+                        }
                     ),
                     contentPadding = PaddingValues(vertical = 14.dp)
                 ) {

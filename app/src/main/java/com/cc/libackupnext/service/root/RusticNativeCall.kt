@@ -68,8 +68,20 @@ internal fun runSimpleNative(
     nativeError: String?,
     failText: String = "操作失败",
     channel: NativeChannel = RUSTIC_CHANNEL,
-): String {
-    nativeError?.let { return failureJson(null, it) }
+): String = runNativeCall(request, native, nativeError, failText, channel).first
+
+/**
+ * 执行 native 请求并解析 [OkResponse]，返回「失败响应 JSON（空串 = 成功） to 响应体」。
+ * 调用方需要读取成功响应里附带的标志位（如 [OkResponse.needFixup]）时用本函数。
+ */
+internal fun runNativeCall(
+    request: String,
+    native: (ByteBuffer) -> Int,
+    nativeError: String?,
+    failText: String = "操作失败",
+    channel: NativeChannel = RUSTIC_CHANNEL,
+): Pair<String, OkResponse?> {
+    nativeError?.let { return failureJson(null, it) to null }
     val op = opOf(request)
     val startedAt = System.currentTimeMillis()
 
@@ -88,14 +100,14 @@ internal fun runSimpleNative(
 
             // 响应缺失或解析失败按成功处理（沿用旧 optBoolean("ok", true) 语义）
             if (code == 0 && response?.ok != false) {
-                ""
+                "" to response
             } else {
-                failureJson(response, "$failText（code=$code）")
+                failureJson(response, "$failText（code=$code）") to response
             }
         }
     } catch (t: Throwable) {
         AppLog.e(TAG, "${failText}异常", t, op)
-        failureJson(null, "${failText}异常：${t.message ?: t.javaClass.simpleName}")
+        failureJson(null, "${failText}异常：${t.message ?: t.javaClass.simpleName}") to null
     }
 }
 

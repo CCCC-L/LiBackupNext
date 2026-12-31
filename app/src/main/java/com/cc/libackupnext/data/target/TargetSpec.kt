@@ -1,6 +1,7 @@
 package com.cc.libackupnext.data.target
 
 import com.cc.libackupnext.data.BackupTarget
+import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.SnapshotKind
 import com.cc.libackupnext.data.AppInfo
 
@@ -101,9 +102,15 @@ object TargetSpecs {
             viewKind = TargetViewKind.DIR,
             helpLines = listOf(
                 "备份：跳过.thumbnails 文件夹及.trashed 开头的文件/文件夹",
-                "恢复：覆盖同名文件，保留新增文件"
+                "恢复：覆盖同名文件，保留新增文件",
+                "删除：仅存储卷内目录提供删除入口，系统目录不开放"
             ),
-            actions = { listOf(ItemAction.OPEN_DIR, ItemAction.DELETE_DIR) },
+            actions = { app ->
+                buildList {
+                    add(ItemAction.OPEN_DIR)
+                    if (MediaPath.isInVolume(app.packageName)) add(ItemAction.DELETE_DIR)
+                }
+            },
             // 「已移除备份目标」才划线；磁盘存在性由界面的 exists 注入判（要按当前用户算，
             // 这里拿不到），见 TargetListing.dirRows
             isMissing = { app -> app.onlyInBackup }

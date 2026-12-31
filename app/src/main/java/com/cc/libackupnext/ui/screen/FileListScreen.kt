@@ -37,7 +37,7 @@ fun FileListScreen(
     listState: LazyListState,
     onOpen: (AppInfo) -> Unit,
     onAdd: (String) -> Unit,
-    /** 打开通用文件夹选择弹窗；这里不暴露文件系统根 "/"，只在存储卷里选。 */
+    /** 打开通用文件夹选择弹窗；允许退到文件系统根 "/" 选系统目录（/ 本身不可选）。 */
     onOpenFolderPicker: (FolderPickerLauncher) -> Unit = {},
     modifier: Modifier = Modifier,
     /** 倒序：顶栏排序菜单里唯一对文件夹列表生效的开关。 */
@@ -50,14 +50,13 @@ fun FileListScreen(
     /** 顶栏选中的用户：+ 号打开的文件夹选择器看他的空间 */
     currentUserId: Int = MediaPath.PRIMARY_USER_ID,
 ) {
-    // 文件 tab 的 + 号只在存储卷里选：要备份的目录都是用户能看见的那几个卷
     val pickFolder: () -> Unit = {
         onOpenFolderPicker(
             FolderPickerLauncher(
                 mode = FolderPickerMode.LOCAL,
+                allowRoot = true,
                 userId = currentUserId,
-                // 文件夹 tab 选备份目录不列自定义存储位置（要备份的目录都在系统卷里）
-                showCustomShares = false,
+                showCustomShares = true,
                 onPick = { path ->
                     val row = dirs.firstOrNull { it.packageName == path }
                     // 只剩备份的行（已移除备份目标）再选一次 = 重新加回目标
