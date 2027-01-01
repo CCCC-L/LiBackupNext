@@ -6,7 +6,6 @@ import androidx.core.content.edit
 import com.cc.libackupnext.data.BackupGroup
 import com.cc.libackupnext.data.BackupTarget
 import com.cc.libackupnext.data.DefaultBackupDirs
-import com.cc.libackupnext.data.DefaultShareDirs
 import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.RemoteRepo
 import com.cc.libackupnext.data.SavedRepo
@@ -452,15 +451,12 @@ internal class SharedShareDirPrefs(context: Context) : ShareDirPrefs {
     private val prefs = PrefsFile.of(context)
 
     override var dirs: List<ShareDir>
-        get() {
-            // 还没写过这个 key 才用默认清单；写过（哪怕空数组）就按存的来
-            val raw = prefs.getString(Keys.SHARE_DIRS, null) ?: return DefaultShareDirs
-            return runCatching {
-                raw.parseJson<List<ShareDirDto>>()
-                    .map { it.toModel() }
-                    .filter { it.path.isNotBlank() }
-            }.getOrDefault(DefaultShareDirs)
-        }
+        get() = runCatching {
+            prefs.getString(Keys.SHARE_DIRS, "[]").orEmpty()
+                .parseJson<List<ShareDirDto>>()
+                .map { it.toModel() }
+                .filter { it.path.isNotBlank() }
+        }.getOrDefault(emptyList())
         set(value) = prefs.edit {
             putString(Keys.SHARE_DIRS, value.map { it.toDto() }.toJsonText())
         }

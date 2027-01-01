@@ -128,7 +128,7 @@ interface ViewPrefs {
  */
 interface ShareDirPrefs {
 
-    /** 已保存的自定义目录，按添加顺序；没写过 key 时是默认清单。 */
+    /** 已保存的自定义目录，按添加顺序。 */
     var dirs: List<ShareDir>
 }
 

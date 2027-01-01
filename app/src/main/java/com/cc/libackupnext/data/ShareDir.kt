@@ -14,11 +14,3 @@ data class ShareDir(
     val path: String,
     val label: String
 )
-
-/**
- * 首次使用（还没有 `share_dirs` 配置）时的默认入口：虚拟SD卡目录。
- *
- * 只是初始值，不是写死的内置项 —— 之后存的就是用户自己的清单；目录不存在时
- * 列第一屏会自动跳过。
- */
-val DefaultShareDirs: List<ShareDir> = listOf(ShareDir("/mnt/rannki", "rannki"))
