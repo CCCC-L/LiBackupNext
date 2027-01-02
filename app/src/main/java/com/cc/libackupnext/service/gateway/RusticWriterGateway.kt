@@ -8,6 +8,7 @@ import com.cc.libackupnext.data.BackupProgress
 import com.cc.libackupnext.data.BackupRequest
 import com.cc.libackupnext.data.BackupSnapshot
 import com.cc.libackupnext.data.BackupTarget
+import com.cc.libackupnext.data.MediaPath
 import com.cc.libackupnext.data.PruneStage
 import com.cc.libackupnext.data.Retention
 import com.cc.libackupnext.data.SnapshotKind
@@ -142,7 +143,13 @@ internal class RusticWriterGateway(
                 // 同批次的多个应用共用一次「打开仓库 + 读索引」
                 batch = batchId?.takeIf { it.isNotBlank() },
                 // 覆盖时沿用备注 / 原生时间与删旧用同一批 id
-                inheritFrom = deleteIds.takeIf { it.isNotEmpty() }
+                inheritFrom = deleteIds.takeIf { it.isNotEmpty() },
+                // 仅内部存储卷根需要把已保存的本地仓库（含当前仓库）传给 :root 做排除，避免仓库自包含
+                localRepoPaths = if (isDir && MediaPath.isEmulatedRoot(request.packageName)) {
+                    repoPrefs.savedRepos.filter { !it.isRemote }.map { it.location }
+                } else {
+                    emptyList()
+                }
             )
 
             val reply = session.remote.call {

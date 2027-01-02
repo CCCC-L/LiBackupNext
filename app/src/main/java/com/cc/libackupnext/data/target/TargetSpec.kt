@@ -101,7 +101,7 @@ object TargetSpecs {
             iconKey = "folder",
             viewKind = TargetViewKind.DIR,
             helpLines = listOf(
-                "备份：跳过.thumbnails 文件夹及.trashed 开头的文件/文件夹",
+                "备份：跳过.thumbnails、.trashed 开头的文件/文件夹；内部存储根目录额外跳过 Android 和本地仓库目录",
                 "恢复：覆盖同名文件，保留新增文件",
                 "删除：存储卷内目录提供删除入口（内部存储根目录与系统目录除外）"
             ),

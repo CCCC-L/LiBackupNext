@@ -132,7 +132,13 @@ data class BackupOptions(
      */
     val kinds: List<String>? = null,
     /** 覆盖备份时沿用旧快照备注和原生快照时间的旧快照 id 列表；label / tag 全用新值。 */
-    val inheritFrom: List<String>? = null
+    val inheritFrom: List<String>? = null,
+    /**
+     * 所有已保存本地仓库的目录路径（仅内部存储卷根备份用来排除仓库自身，普通目录 / 应用忽略）。
+     *
+     * 由主进程从 `savedRepos` 读好经请求传给 :root，root 进程不直接读 SharedPreferences（跨进程内存缓存不刷新）。
+     */
+    val localRepoPaths: List<String> = emptyList()
 )
 
 /** 主进程发给 root 的恢复请求（root 侧自己消费，不直接透传给 Rust）。 */

@@ -51,6 +51,44 @@ private val BACKUP_EXCLUDES: List<String> = buildList {
  */
 private val APK_EXCLUDES = listOf("**/*.apk", "!*/", "!.*/")
 
+/** 主用户内部存储的常见别名前缀（不含已统一走 [MediaPath.physical] 的 `/storage/emulated/0`）。 */
+private val PRIMARY_VOLUME_ALIASES = listOf("/sdcard", "/storage/self/primary")
+
+/**
+ * 内部存储卷根（`source` 为 `/data/media/<n>`）备份的额外排除规则：排除 `Android`（避免与各应用外部数据重复）
+ * 和所有已保存本地仓库的物理目录（清单已含当前仓库），防止仓库把自身备进去。
+ * 卷外路径、空路径、`source` 本身一律忽略，绝不能把整卷排光。
+ *
+ * rustic 把 `excludes` 交给 `OverrideBuilder`：`!` 开头表示排除，这里写全物理路径（与 [BACKUP_EXCLUDES] 一致），
+ * 不带尾 `/`、不加双星递归后缀，命中目录条目自身即剪枝整棵子树。
+ */
+internal fun volumeRootExcludes(source: String, localRepoPaths: List<String>): List<String> {
+    val root = source.trimEnd('/')
+    if (!root.startsWith('/') || root.length <= 1) return emptyList()
+    val repoExcludes = localRepoPaths.asSequence()
+        .map(::localRepoPhysicalDir)
+        .filter { it.startsWith("$root/") }
+        .distinct()
+        .map { "!${escapeOverrideGlob(it)}" }
+        .toList()
+    return listOf("!${escapeOverrideGlob(root)}/Android") + repoExcludes
+}
+
+/** 本地仓库位置换算成物理目录：支持 `/storage/emulated/<n>`、`/data/media/<n>` 及 [PRIMARY_VOLUME_ALIASES] 别名。 */
+private fun localRepoPhysicalDir(raw: String): String {
+    val p = MediaPath.physical(raw.removePrefix("file://").trim()).trimEnd('/')
+    val alias = PRIMARY_VOLUME_ALIASES.firstOrNull { p == it || p.startsWith("$it/") } ?: return p
+    return "/data/media/0" + p.removePrefix(alias)
+}
+
+/** 转义 gitignore / glob 元字符（`\` `*` `?` `[`），避免特殊仓库目录名被当通配符展开。 */
+private fun escapeOverrideGlob(path: String): String = buildString(path.length) {
+    for (c in path) {
+        if (c == '\\' || c == '*' || c == '?' || c == '[') append('\\')
+        append(c)
+    }
+}
+
 internal class RusticRequestBuilder(
     private val context: Context,
     private val appState: AppState
@@ -102,8 +140,10 @@ internal class RusticRequestBuilder(
             )
             return RusticBackupRequest(
                 items = listOf(dirItem),
-                // 不备份.thumbnails 文件夹和 .trashed开头的文件
-                excludes = listOf("!.thumbnails", "!.trashed*"),
+                // 不备份.thumbnails 文件夹和 .trashed开头的文件；卷根再排 Android 与本地仓库。
+                // 注意必须放顶层：item.excludes 非空会整体替换顶层 excludes。
+                excludes = listOf("!.thumbnails", "!.trashed*") +
+                    (if (volRoot) volumeRootExcludes(source, options.localRepoPaths) else emptyList()),
                 batch = batch,
                 inheritFrom = options.inheritFrom.orEmpty()
             )

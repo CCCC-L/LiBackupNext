@@ -7917,6 +7917,27 @@ mod tests {
         assert!(vr.volume_root);
     }
 
+    /// 直接验证 Kotlin 生成的卷根排除串在 rustic `Excludes` -> `Override` 下的真实匹配行为：
+    /// 全物理路径、`!` 排除、命中目录条目自身即 Ignore（无需 `/**`）、不误伤前缀相近目录。
+    #[test]
+    fn volume_root_excludes_match_override_semantics() {
+        let mut opts = rustic_core::BackupOptions::default();
+        opts.excludes.globs = vec![
+            "!.thumbnails".to_string(),
+            "!/data/media/0/Android".to_string(),
+            "!/data/media/0/Download/T".to_string(),
+        ];
+        let ov = opts.excludes.as_override().unwrap();
+
+        assert!(ov.matched("/data/media/0/Android", true).is_ignore(), "Android 目录自身即命中排除");
+        assert!(ov.matched("/data/media/0/Download/T", true).is_ignore(), "仓库目录自身即命中排除");
+        assert!(ov.matched("/data/media/0/DCIM", true).is_none(), "普通目录不能被误排");
+        assert!(ov.matched("/data/media/0/Download", true).is_none(), "仓库父目录本身不能被误排");
+        assert!(ov.matched("/data/media/0/Download/T2", true).is_none(), "前缀相近目录不能被误排");
+        assert!(ov.matched("/data/media/0/DCIM/.thumbnails", true).is_ignore(), ".thumbnails 仍被排除");
+        assert!(ov.matched("/data/media/0/DCIM/a.jpg", false).is_none(), "普通文件不能被误排");
+    }
+
     /// 端到端：as_path="" 平铺备份 + volume_root=true 直接解到卷根，验证无壳、不动根权限属主、保留额外文件。
     #[test]
     fn volume_root_flat_backup_and_restore() {

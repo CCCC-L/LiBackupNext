@@ -672,7 +672,7 @@ fun FolderPickerDialog(
                 }
             }
 
-            // 悬浮按钮：卷列表页不显示。本地 "/" 不可选；内部存储卷根可选。
+            // 悬浮按钮：卷列表页不显示。本地 "/" 不可选。
             // 不可选时用不透明灰底（默认禁用色半透明会透出底下文字），Button 保持可点以便点击弹提示。
             if (page.path != VOLUME_PAGE) {
                 val rootNotAllowed = isLocal && page.path == "/"
