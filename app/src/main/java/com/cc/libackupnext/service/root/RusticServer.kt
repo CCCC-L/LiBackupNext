@@ -418,13 +418,16 @@ object RusticServer {
                 // kind 直接命中缓存 —— 否则每进一次 native 都要为元数据付一个往返（~500ms）
                 val allIds = byKind.values.toList()
 
-                // 目录恢复：把快照写回原路径的父目录，顶层目录名就是文件夹名。
+                // 目录恢复：普通目录把快照写回原路径的父目录（顶层目录名就是文件夹名）；
+                // 内部存储卷根是平铺快照（volumeRoot=true），由 restoreTree 解到 target 自身。
                 byKind[SnapshotKind.DIR]?.let { id ->
                     emit(SnapshotKind.DIR, "running")
 
                     // 和备份对称：写到 /data/media/<n>，而不是 FUSE 的 /sdcard。
-                    // 卷内刷卷属主 + 2770 + 父目录 ctx；非卷（/data/adb 等）按快照记录还原，不动标签。
+                    // 普通卷内目录刷卷属主 + 2770 + 父目录 ctx；卷根只刷子目录属主/2770，整树固定 media_rw_data_file:s0；
+                    // 非卷（/data/adb 等）按快照记录还原，不动标签。
                     val target = File(MediaPath.physical(packageName))
+                    val volRoot = MediaPath.isEmulatedRoot(packageName)
                     val volOwner = volumeOwner(context, target.absolutePath)
                     val owner = volOwner?.let { RestoreOwner.Fixed(it.first, it.second) }
                         ?: RestoreOwner.Recorded
@@ -436,7 +439,8 @@ object RusticServer {
                         owner = owner,
                         parentContext = volOwner != null,
                         dirMode = if (volOwner != null) "2770" else null,
-                        siblings = allIds
+                        siblings = allIds,
+                        volumeRoot = volRoot
                     )
                     if (error != null) {
                         emit(SnapshotKind.DIR, "failed")

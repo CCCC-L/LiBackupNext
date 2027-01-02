@@ -72,14 +72,16 @@ internal class RusticRestoreSupport(
     /**
      * 把一个快照解到 [dest]，并收尾 [target] 的归属、SELinux 标签与目录权限。
      *
-     * 目录 / 应用数据恢复解到 [target] 的父目录（快照带顶层目录名，[dest] 默认取父目录）；
-     * 导出图标这类解包根即目标自身的场景，[dest] 与 [target] 传同一个路径。
-     * 收尾由 Rust 在解包时完成（仅 [RestoreOwner.Fixed] 应用 dirMode / 标签），未完成时才回退 shell `fixupTree`。
+     * 普通目录 / 应用数据快照带顶层目录名，[dest] 默认取 [target] 的父目录；导出图标等解包根即目标自身的场景传 `dest = target`。
+     * 内部存储卷根（[volumeRoot] = true，平铺快照）强制解到 [target] 自身并忽略 [parentContext]。
+     * 收尾由 Rust 在解包时完成（仅 [RestoreOwner.Fixed] 应用 dirMode / 标签），未完成时回退 shell `fixupTree`；
+     * 但卷根绝不回退（`chcon -R` / `chmod -R` 会改到卷下现有非快照目录），直接报错返回。
      *
      * @param stage 快照类型，Rust 侧用它给字节进度帧标 stage
      * @param delete 恢复后删掉 [dest] 里快照没有的文件。**里面还有别的东西时绝不能开**
-     * @param parentContext 用父目录的 SELinux 上下文（外部存储必须 true）
+     * @param parentContext 用父目录的 SELinux 上下文（普通卷内目录传 true）
      * @param dirMode 目录权限覆盖（八进制字符串如 "2770"）；null = 用快照目录权限
+     * @param volumeRoot 是否为内部存储卷根平铺快照恢复
      * @return 出错时返回给用户看的说明，成功返回 null
      */
     fun restoreTree(
@@ -93,19 +95,21 @@ internal class RusticRestoreSupport(
         parentContext: Boolean = false,
         dirMode: String? = null,
         // 这次恢复的全部快照 id，见 [RestoreTreeRequest.siblings]
-        siblings: List<String> = emptyList()
+        siblings: List<String> = emptyList(),
+        volumeRoot: Boolean = false
     ): String? {
         val startedAt = System.currentTimeMillis()
         val dirModeBits = dirMode?.toIntOrNull(8)
         val item = RestoreTreeItem(
             id = snapshotId,
-            dest = dest.absolutePath,
+            dest = (if (volumeRoot) target else dest).absolutePath,
             delete = delete,
             stage = stage,
             owner = owner,
             dirMode = dirModeBits,
             labelTarget = target.absolutePath,
-            parentContext = parentContext
+            parentContext = parentContext && !volumeRoot,
+            volumeRoot = volumeRoot
         )
         val (error, needFixup) = runRestoreItem(item, siblings)
         if (error.isNotBlank()) return error
@@ -113,6 +117,10 @@ internal class RusticRestoreSupport(
 
         val invalidDirMode = dirMode != null && dirModeBits == null
         if (owner is RestoreOwner.Fixed && (needFixup || invalidDirMode)) {
+            if (volumeRoot) {
+                AppLog.w("恢复", "卷根恢复原生收尾未完成（needFixup=$needFixup, invalidDirMode=$invalidDirMode），已拒绝回退 shell 修正")
+                return "卷根恢复权限/标签收尾未完成，已停止以免改到整卷现有目录，请重试恢复"
+            }
             AppLog.w("恢复", "原生收尾未完全生效，回退 shell 修正 ${target.absolutePath}")
             // uid/gid 传 null：归属已由 Rust 设好，再 chown -R 会清掉已恢复的 setuid/setgid 位
             fixupTree(target, uid = null, gid = null, parentContext = parentContext, dirMode = dirMode)

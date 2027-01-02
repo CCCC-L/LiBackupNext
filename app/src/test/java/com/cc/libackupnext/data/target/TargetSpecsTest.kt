@@ -166,6 +166,33 @@ class TargetSpecsTest {
     }
 
     @Test
+    fun `内部存储根目录不提供删除文件夹入口`() {
+        val actions = TargetSpecs.of(BackupTarget.DIR).actions
+
+        listOf(
+            "/storage/emulated/0",
+            "/storage/emulated/0/",
+            "/storage/emulated/10",
+            "/data/media/0",
+            "/data/media/10"
+        ).forEach { path ->
+            val list = actions(app(packageName = path))
+            assertEquals("$path 应保留打开文件夹", listOf(ItemAction.OPEN_DIR), list)
+            assertFalse("$path 是内部存储卷根，不应提供删除文件夹", ItemAction.DELETE_DIR in list)
+        }
+
+        // 卷内子目录与可移除卷根仍照常提供删除入口
+        assertEquals(
+            listOf(ItemAction.OPEN_DIR, ItemAction.DELETE_DIR),
+            actions(app(packageName = "/storage/emulated/0/DCIM"))
+        )
+        assertEquals(
+            listOf(ItemAction.OPEN_DIR, ItemAction.DELETE_DIR),
+            actions(app(packageName = "/storage/ABCD-1234"))
+        )
+    }
+
+    @Test
     fun `目录的划线只看「已移除备份目标」，磁盘存在性由调用方注入`() {
         val spec = TargetSpecs.of(BackupTarget.DIR)
 

@@ -79,9 +79,11 @@ internal class RusticRequestBuilder(
 
         // 目录备份：一个目录就是一个快照，label 是 `<绝对路径>:dir` —— 类型仍在最后，
         // 和应用 / 固定目标同构，SnapshotMeta 一套规则就能解析全部 label。
-        // 快照里顶层目录名用文件夹名（as_path），恢复时落到父目录即可还原。
+        // 普通目录快照里顶层目录名用文件夹名（as_path），恢复时落到父目录即可还原；
+        // 内部存储卷根直接平铺（as_path = ""），恢复时解到卷根自身。
         if (packageName.startsWith('/')) {
             val dir = File(packageName)
+            val volRoot = MediaPath.isEmulatedRoot(packageName)
             // 备份走物理路径：/storage/emulated/<n> 是 FUSE 视图，root 读写会被权限限制。
             // 判存在性也用同一份物理路径 —— 否则非主用户永远「目录不存在」，而且不报错。
             val source = MediaPath.physical(packageName)
@@ -92,7 +94,7 @@ internal class RusticRequestBuilder(
                 label = "${MediaPath.normalize(packageName)}:${SnapshotKind.DIR.key}",
                 tags = tags,
                 sources = listOf(source),
-                asPath = dir.name,
+                asPath = if (volRoot) "" else dir.name,
                 skipReason = if (File(source).isDirectory) null else "目录不存在"
             ).copy(
                 // 目录也要显式 parent：否则每次备份都要全量扫一遍仓库找同类最新快照

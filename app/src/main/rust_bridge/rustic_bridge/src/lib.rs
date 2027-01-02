@@ -392,6 +392,10 @@ struct RestoreItem {
     /// true = 取 label_target 父目录标签并无条件刷；false = 取自身标签，仅含 `:c` 类别时刷。仅 Fixed 生效。
     #[serde(default)]
     parent_context: bool,
+    /// 内部存储卷根（平铺快照）专用：整树固定刷 `u:object_r:media_rw_data_file:s0`（跳过 plan_selinux），
+    /// 只刷根标签、不动根的 uid/gid/mode（卷根在 Android 上恒已存在）。仅 Fixed 生效。
+    #[serde(default)]
+    volume_root: bool,
 }
 
 /// 归属三态：固定 uid/gid、按快照记录还原、不动归属。wire 用 `type` 字段区分（snake_case）。
@@ -4952,6 +4956,21 @@ fn plan_selinux(_source: Option<&Path>, _parent_context: bool) -> (Option<Selinu
     (None, false)
 }
 
+/// 内部存储卷根（`/data/media/<n>`）整棵树的固定标签：不带 MLS 类别，外部存储通用。
+/// 不能只靠 `plan_selinux`：源标签不含 `:c` 且 `parent_context=false` 时它返回 None（既不刷也不回退）。
+#[cfg(unix)]
+fn volume_root_selinux() -> Option<SelinuxLabel> {
+    Some(SelinuxLabel {
+        ctx: b"u:object_r:media_rw_data_file:s0".to_vec(),
+        failed: AtomicBool::new(false),
+    })
+}
+
+#[cfg(not(unix))]
+fn volume_root_selinux() -> Option<SelinuxLabel> {
+    None
+}
+
 /// Fixed 收尾的 SELinux 标签源路径：`parent_context=true` 取作用根父目录，否则取作用根自身。
 fn selinux_source(root: &Path, parent_context: bool) -> &Path {
     if parent_context {
@@ -4962,7 +4981,7 @@ fn selinux_source(root: &Path, parent_context: bool) -> &Path {
 }
 
 /// 单个恢复 item 的收尾参数：归属、目录权限覆盖（POSIX 位）与原生 SELinux 标签。
-/// 非 Fixed 策略除 `owner` 外一律留空，由 Rust 统一忽略标签/权限覆盖字段。
+/// 非 Fixed 策略只保留 `owner`，其余收尾字段一律留空由 Rust 忽略。
 #[derive(Default)]
 struct ItemMeta {
     owner: OwnerPolicy,
@@ -4971,6 +4990,7 @@ struct ItemMeta {
     root_owner: Option<OwnerIds>,
     selinux: Option<SelinuxLabel>,
     label_setup_failed: bool,
+    volume_root: bool,
 }
 
 impl ItemMeta {
@@ -4982,15 +5002,19 @@ impl ItemMeta {
             };
         };
         let label_target = item.label_target.as_ref().map(PathBuf::from);
-        let ctx_source = label_target
-            .as_deref()
-            .map(|root| selinux_source(root, item.parent_context));
         // parent_context=false 时标签源是作用根自身：尚未创建时先建出来供读标签
-        //（create_dir_all 不改已有目录的标签与属主）；收尾时会补齐它的属主、权限与标签。
+        //（create_dir_all 不改已有目录的标签与属主）。
         if let Some(root) = &label_target {
             let _ = std::fs::create_dir_all(root);
         }
-        let (selinux, label_setup_failed) = plan_selinux(ctx_source, item.parent_context);
+        let (selinux, label_setup_failed) = if item.volume_root {
+            (volume_root_selinux(), false)
+        } else {
+            let ctx_source = label_target
+                .as_deref()
+                .map(|root| selinux_source(root, item.parent_context));
+            plan_selinux(ctx_source, item.parent_context)
+        };
         Self {
             owner: item.owner,
             dir_mode: item.dir_mode,
@@ -5001,6 +5025,7 @@ impl ItemMeta {
             }),
             selinux,
             label_setup_failed,
+            volume_root: item.volume_root,
         }
     }
 }
@@ -5588,13 +5613,20 @@ fn restore_snapshot<S: rustic_core::IndexedFull + Sync>(
             label_root_done = true;
         }
     }
-    // 兜底不在快照目录清单里的作用根（如旧版无根节点的空目录快照）；绝不拿 dest（父目录）当作用根
+    // 兜底不在快照目录清单里的作用根（空目录快照、平铺后的卷根）；绝不拿 dest（父目录）当作用根
     if let Some(root) = &meta.label_target {
         if !label_root_done && root.is_dir() {
-            chown_path(root, meta.root_owner);
-            apply_dir_mode(root, None, meta.dir_mode, &mut dir_mode_failed);
-            if let Some(label) = selinux {
-                label.set_path(root);
+            if meta.volume_root {
+                // 卷根在Android 上已存在：只确保根标签正确，绝不动根的 uid/gid/mode
+                if let Some(label) = selinux {
+                    label.set_path(root);
+                }
+            } else {
+                chown_path(root, meta.root_owner);
+                apply_dir_mode(root, None, meta.dir_mode, &mut dir_mode_failed);
+                if let Some(label) = selinux {
+                    label.set_path(root);
+                }
             }
         }
     }
@@ -7872,6 +7904,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn restore_item_volume_root_serde_default() {
+        let plain: super::RestoreItem =
+            serde_json::from_str(r#"{"id":"x","dest":"/tmp"}"#).unwrap();
+        assert!(!plain.volume_root);
+
+        let vr: super::RestoreItem = serde_json::from_str(
+            r#"{"id":"x","dest":"/data/media/0","volume_root":true}"#,
+        )
+        .unwrap();
+        assert!(vr.volume_root);
+    }
+
+    /// 端到端：as_path="" 平铺备份 + volume_root=true 直接解到卷根，验证无壳、不动根权限属主、保留额外文件。
+    #[test]
+    fn volume_root_flat_backup_and_restore() {
+        let base = std::env::temp_dir().join(format!("rustic-volroot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let repo_dir = base.join("repo");
+        let src = base.join("src_vol");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(src.join("DCIM/sub")).unwrap();
+        std::fs::write(src.join("DCIM/a.txt"), b"flat-a").unwrap();
+        std::fs::write(src.join("DCIM/sub/b.txt"), b"flat-b").unwrap();
+        std::fs::write(src.join("top.txt"), b"top").unwrap();
+        std::fs::create_dir_all(src.join(".thumbnails")).unwrap();
+        std::fs::write(src.join(".thumbnails").join("junk"), b"junk").unwrap();
+
+        let repo = repo_dir.to_string_lossy().to_string();
+        let _guard = setup_repo(&repo);
+
+        let request = BackupRequest {
+            items: vec![BackupItem {
+                stage: "dir".to_string(),
+                label: "/storage/emulated/0:dir".to_string(),
+                tags: vec!["0||user|1700000000000".to_string()],
+                sources: vec![src.to_string_lossy().to_string()],
+                as_path: Some(String::new()),
+                skip_reason: None,
+                parent: None,
+                excludes: Vec::new(),
+                ignore_inode: false,
+            }],
+            excludes: vec!["!.thumbnails".to_string()],
+            batch: None,
+            inherit_from: Vec::new(),
+        };
+        let progress = Arc::new(ProgressCtx::detached());
+        backup_repo(&request, progress).unwrap();
+
+        let snaps = super::list_snapshots(&super::ListRequest {
+            package_name: "/storage/emulated/0".to_string(),
+        })
+        .unwrap();
+        assert_eq!(snaps.len(), 1, "卷根 label 快照应恰好一条");
+        let snap_id = snaps[0].id.clone();
+
+        #[cfg(unix)]
+        let (uid, gid) = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
+        #[cfg(not(unix))]
+        let (uid, gid) = (0u32, 0u32);
+
+        let out_root = base.join("out_vol");
+        std::fs::create_dir_all(&out_root).unwrap();
+        std::fs::write(out_root.join("keep.txt"), b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out_root, std::fs::Permissions::from_mode(0o750)).unwrap();
+        }
+
+        let need_fixup = super::restore_snapshots(&super::RestoreRequest {
+            items: vec![super::RestoreItem {
+                id: snap_id,
+                dest: out_root.to_string_lossy().to_string(),
+                delete: false,
+                stage: "dir".to_string(),
+                owner: super::OwnerPolicy::Fixed { uid, gid },
+                dir_mode: Some(0o2770),
+                label_target: Some(out_root.to_string_lossy().to_string()),
+                // 故意传 true：volume_root 分支必须忽略父目录标签探测、直接固定标签
+                parent_context: true,
+                volume_root: true,
+            }],
+            siblings: Vec::new(),
+        })
+        .expect("卷根平铺恢复应该成功");
+        assert!(!need_fixup, "平铺恢复原生收尾不应需要 shell fixup");
+
+        assert_eq!(std::fs::read(out_root.join("top.txt")).unwrap(), b"top");
+        assert_eq!(std::fs::read(out_root.join("DCIM/a.txt")).unwrap(), b"flat-a");
+        assert_eq!(std::fs::read(out_root.join("DCIM/sub/b.txt")).unwrap(), b"flat-b");
+        assert!(!out_root.join("0").exists(), "平铺快照不应再产出 0 壳目录");
+        assert!(!out_root.join(".thumbnails").exists(), ".thumbnails 应被排除");
+        assert_eq!(
+            std::fs::read(out_root.join("keep.txt")).unwrap(),
+            b"keep",
+            "delete=false 必须保留卷根现有额外文件"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let root_meta = std::fs::metadata(&out_root).unwrap();
+            assert_eq!(root_meta.mode() & 0o7777, 0o750, "卷根权限绝不能被改");
+            assert_eq!((root_meta.uid(), root_meta.gid()), (uid, gid), "卷根属主绝不能被改");
+            let child_mode = std::fs::metadata(out_root.join("DCIM")).unwrap().mode() & 0o7777;
+            assert_eq!(child_mode, 0o2770, "子目录按 dir_mode 覆盖为 2770");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 目录一多，恢复结果必须逐字节一致。
     ///
     /// 这条测试盯的是 [PACK_CACHE]：目录遍历现在把 tree 包整包拉下来，每个目录的树都
@@ -8715,7 +8861,7 @@ mod tests {
 
         super::restore_snapshots(&super::RestoreRequest {
             items: vec![super::RestoreItem {
-                id: snap.id,
+                id: snap.id.clone(),
                 dest: out.to_string_lossy().to_string(),
                 delete: false,
                 stage: "user".to_string(),

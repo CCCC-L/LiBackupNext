@@ -206,7 +206,12 @@ data class RestoreTreeItem(
     /** 原生标签与目录权限覆盖的作用根（target 路径）。仅 Fixed 生效。 */
     @SerialName("label_target") val labelTarget: String? = null,
     /** 标签源取 labelTarget 的父目录（外部存储无 MLS 类别）并无条件刷；false = 取自身标签，仅含 `:c` 时刷。 */
-    @SerialName("parent_context") val parentContext: Boolean = false
+    @SerialName("parent_context") val parentContext: Boolean = false,
+    /**
+     * 内部存储卷根（平铺快照）专用：解到 [labelTarget] 自身，整树固定刷 `u:object_r:media_rw_data_file:s0`（不走 ctx 探测）。
+     * 卷根在 Android 上恒已存在，只刷根标签、不动根的 uid/gid/mode；收尾异常也不回退 shell `fixupTree`。
+     */
+    @SerialName("volume_root") val volumeRoot: Boolean = false
 )
 
 /** 恢复归属三态，wire 形式为 `{"type":"fixed","uid":..,"gid":..}` / `{"type":"recorded"}` / `{"type":"keep"}`。 */
